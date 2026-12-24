@@ -1,8 +1,11 @@
 package com.mirrorpull.app.ui.screens
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
+import android.view.View
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.DownloadListener
 import android.webkit.WebChromeClient
@@ -11,6 +14,8 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -40,6 +45,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.Badge
@@ -64,6 +70,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -71,6 +78,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -86,11 +94,22 @@ import com.mirrorpull.app.ui.components.Formatters
 import kotlinx.coroutines.launch
 import java.io.ByteArrayInputStream
 
-private data class BrowserTab(
+private const val DESKTOP_USER_AGENT =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+private class BrowserTab(
     val id: Int,
-    var url: String = "https://duckduckgo.com",
-    var title: String = "New Tab"
-)
+    initialUrl: String = "",
+    initialTitle: String = "New Tab"
+) {
+    var url by mutableStateOf(initialUrl)
+    var title by mutableStateOf(initialTitle)
+    var progress by mutableIntStateOf(0)
+    var isLoading by mutableStateOf(false)
+    var desktopMode by mutableStateOf(false)
+    @Volatile var cachedUrl: String = initialUrl
+    @Volatile var cachedUserAgent: String = ""
+}
 
 private val AD_HOST_BLOCKLIST = setOf(
     "doubleclick.net",
@@ -108,6 +127,7 @@ private val AD_HOST_BLOCKLIST = setOf(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BrowserScreen(
+    isVisible: Boolean,
     settings: AppSettings,
     bookmarks: List<BrowserBookmarkEntity>,
     history: List<BrowserHistoryEntity>,
@@ -120,45 +140,26 @@ fun BrowserScreen(
     onAddHistory: (title: String, url: String) -> Unit,
     onClearHistory: () -> Unit
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val tabs = remember { mutableStateListOf(BrowserTab(id = 1)) }
+
+    val tabs = remember {
+        mutableStateListOf(
+            BrowserTab(id = 1).apply { desktopMode = settings.browserDesktopMode }
+        )
+    }
+    val webViews = remember { mutableStateMapOf<Int, WebView>() }
     var activeTabId by remember { mutableIntStateOf(1) }
     var nextTabId by remember { mutableIntStateOf(2) }
     val activeTab = tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
 
-    var addressInput by remember(activeTabId) { mutableStateOf(activeTab.url) }
-    var pageTitle by remember { mutableStateOf(activeTab.title) }
-    var loadProgress by remember { mutableIntStateOf(0) }
-    var isLoading by remember { mutableStateOf(false) }
-    var desktopMode by remember { mutableStateOf(settings.browserDesktopMode) }
+    var addressInput by remember { mutableStateOf(activeTab.url) }
     var adBlockOn by remember { mutableStateOf(settings.browserAdBlockEnabled) }
-    var incognitoMode by remember { mutableStateOf(false) }
+    val incognitoMode = false
 
     val sniffedLinks = remember { mutableStateListOf<SniffedLink>() }
     var showSniffedSheet by remember { mutableStateOf(false) }
     var showBookmarksSheet by remember { mutableStateOf(false) }
-    var webViewRef by remember { mutableStateOf<WebView?>(null) }
-
-    // If user clicked "Refresh in Browser" on an expired mirror, navigate to its host/url
-    LaunchedEffect(refreshRequest) {
-        if (refreshRequest != null) {
-            val target = refreshRequest.oldUrl
-            addressInput = target
-            webViewRef?.loadUrl(target)
-        }
-    }
-
-    fun navigateTo(raw: String) {
-        val trimmed = raw.trim()
-        val dest = when {
-            trimmed.startsWith("http://") || trimmed.startsWith("https://") -> trimmed
-            trimmed.contains(".") && !trimmed.contains(" ") -> "https://$trimmed"
-            else -> settings.browserSearchEngine + Uri.encode(trimmed)
-        }
-        addressInput = dest
-        activeTab.url = dest
-        webViewRef?.loadUrl(dest)
-    }
 
     fun captureHeaders(url: String, pageUrl: String, userAgent: String?): Map<String, String> = buildMap {
         if (!incognitoMode) {
@@ -169,9 +170,16 @@ fun BrowserScreen(
         if (!userAgent.isNullOrBlank()) put("User-Agent", userAgent)
     }
 
-    fun handleDetectedDownload(url: String, userAgent: String?, contentDisposition: String?, mimeType: String?, contentLength: Long) {
-        val pageUrl = webViewRef?.url.orEmpty()
-        val headers = captureHeaders(url, pageUrl, userAgent)
+    fun handleDetectedDownload(
+        tab: BrowserTab,
+        url: String,
+        userAgent: String?,
+        contentDisposition: String?,
+        mimeType: String?,
+        contentLength: Long
+    ) {
+        val pageUrl = tab.cachedUrl.ifBlank { tab.url }
+        val headers = captureHeaders(url, pageUrl, userAgent ?: tab.cachedUserAgent.ifBlank { null })
         if (refreshRequest != null) {
             onRefreshCaptured(url, headers)
             return
@@ -184,9 +192,117 @@ fun BrowserScreen(
         showSniffedSheet = true
     }
 
+    fun getOrCreateWebView(tab: BrowserTab): WebView {
+        webViews[tab.id]?.let { return it }
+        return createBrowserWebView(
+            context = context,
+            desktopMode = tab.desktopMode,
+            adBlockEnabled = { adBlockOn },
+            sniffMedia = { settings.browserSniffMedia },
+            currentPageUrl = { tab.cachedUrl },
+            currentUserAgent = { tab.cachedUserAgent.ifBlank { null } },
+            onPageStarted = { url ->
+                tab.isLoading = true
+                tab.url = url
+                tab.cachedUrl = url
+                if (activeTabId == tab.id) {
+                    addressInput = url
+                }
+            },
+            onPageFinished = { url, title ->
+                tab.isLoading = false
+                val displayTitle = title.ifBlank { url }
+                tab.title = displayTitle
+                tab.url = url
+                tab.cachedUrl = url
+                if (activeTabId == tab.id) {
+                    addressInput = url
+                }
+                if (!incognitoMode && url != "about:blank") {
+                    onAddHistory(displayTitle, url)
+                }
+            },
+            onProgressChanged = { progress ->
+                tab.progress = progress
+            },
+            onDownloadDetected = { url, ua, cd, mime, len ->
+                handleDetectedDownload(tab, url, ua, cd, mime, len)
+            },
+            onMediaSniffed = { url, pageUrl, ua ->
+                val headers = captureHeaders(url, pageUrl, ua)
+                val name = HttpHeaderUtils.extractFileName(null, url)
+                scope.launch {
+                    if (sniffedLinks.none { it.url == url }) {
+                        sniffedLinks.add(0, SniffedLink(url, name, null, -1L, headers, pageUrl))
+                    }
+                }
+            }
+        ).also { wv ->
+            tab.cachedUserAgent = runCatching { wv.settings.userAgentString.orEmpty() }.getOrDefault("")
+            webViews[tab.id] = wv
+        }
+    }
+
+    fun navigateTo(raw: String, tab: BrowserTab = activeTab) {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return
+        val dest = when {
+            trimmed.startsWith("http://") || trimmed.startsWith("https://") -> trimmed
+            trimmed.contains(".") && !trimmed.contains(" ") -> "https://$trimmed"
+            else -> settings.browserSearchEngine + Uri.encode(trimmed)
+        }
+        tab.url = dest
+        tab.cachedUrl = dest
+        if (activeTabId == tab.id) {
+            addressInput = dest
+        }
+        getOrCreateWebView(tab).loadUrl(dest)
+    }
+
+    fun switchTab(tab: BrowserTab) {
+        activeTabId = tab.id
+        addressInput = tab.url
+    }
+
+    // Keep address bar in sync when switching tabs
+    LaunchedEffect(activeTabId) {
+        addressInput = activeTab.url
+    }
+
+    // If user clicked "Refresh in Browser" on an expired mirror, navigate to its url
+    LaunchedEffect(refreshRequest) {
+        if (refreshRequest != null) {
+            navigateTo(refreshRequest.oldUrl, activeTab)
+        }
+    }
+
+    // Hardware/gesture back navigates inside the active WebView when the browser tab is visible
+    BackHandler(enabled = isVisible && webViews[activeTab.id]?.canGoBack() == true) {
+        webViews[activeTab.id]?.goBack()
+    }
+
+    // Clean up all WebViews only when the root composable is permanently disposed (app exit)
+    DisposableEffect(Unit) {
+        onDispose {
+            if (settings.browserClearOnExit) {
+                runCatching {
+                    webViews.values.firstOrNull()?.clearCache(true)
+                    CookieManager.getInstance().removeAllCookies(null)
+                }
+            }
+            webViews.values.forEach { wv ->
+                runCatching {
+                    (wv.parent as? ViewGroup)?.removeView(wv)
+                    wv.destroy()
+                }
+            }
+            webViews.clear()
+        }
+    }
+
     Scaffold(
         floatingActionButton = {
-            if (sniffedLinks.isNotEmpty()) {
+            if (isVisible && sniffedLinks.isNotEmpty()) {
                 FloatingActionButton(
                     onClick = { showSniffedSheet = true },
                     containerColor = MaterialTheme.colorScheme.primary
@@ -238,11 +354,7 @@ fun BrowserScreen(
                 items(tabs, key = { it.id }) { tab ->
                     FilterChip(
                         selected = tab.id == activeTabId,
-                        onClick = {
-                            activeTabId = tab.id
-                            addressInput = tab.url
-                            webViewRef?.loadUrl(tab.url)
-                        },
+                        onClick = { switchTab(tab) },
                         label = {
                             Text(tab.title.take(16), maxLines = 1, overflow = TextOverflow.Ellipsis)
                         },
@@ -255,12 +367,18 @@ fun BrowserScreen(
                                         .size(16.dp)
                                         .clickable {
                                             val idx = tabs.indexOfFirst { it.id == tab.id }
-                                            tabs.removeAt(idx)
-                                            if (activeTabId == tab.id) {
-                                                val fallback = tabs.first()
-                                                activeTabId = fallback.id
-                                                addressInput = fallback.url
-                                                webViewRef?.loadUrl(fallback.url)
+                                            if (idx >= 0) {
+                                                tabs.removeAt(idx)
+                                                webViews.remove(tab.id)?.let { wv ->
+                                                    runCatching {
+                                                        (wv.parent as? ViewGroup)?.removeView(wv)
+                                                        wv.destroy()
+                                                    }
+                                                }
+                                                if (activeTabId == tab.id && tabs.isNotEmpty()) {
+                                                    val fallback = tabs[idx.coerceAtMost(tabs.lastIndex)]
+                                                    switchTab(fallback)
+                                                }
                                             }
                                         }
                                 )
@@ -271,11 +389,11 @@ fun BrowserScreen(
                 item {
                     IconButton(
                         onClick = {
-                            val newTab = BrowserTab(id = nextTabId++)
+                            val newTab = BrowserTab(id = nextTabId++).apply {
+                                desktopMode = settings.browserDesktopMode
+                            }
                             tabs.add(newTab)
-                            activeTabId = newTab.id
-                            addressInput = newTab.url
-                            webViewRef?.loadUrl(newTab.url)
+                            switchTab(newTab)
                         },
                         modifier = Modifier.size(32.dp)
                     ) {
@@ -291,20 +409,40 @@ fun BrowserScreen(
                     .padding(horizontal = 8.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(onClick = { webViewRef?.goBack() }, modifier = Modifier.size(36.dp)) {
+                IconButton(
+                    onClick = { webViews[activeTab.id]?.goBack() },
+                    modifier = Modifier.size(36.dp)
+                ) {
                     Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
                 }
                 OutlinedTextField(
                     value = addressInput,
                     onValueChange = { addressInput = it },
                     singleLine = true,
-                    placeholder = { Text("Search or enter mirror URL") },
+                    placeholder = { Text("Enter URL or search") },
+                    trailingIcon = if (addressInput.isNotEmpty()) {
+                        {
+                            IconButton(
+                                onClick = { addressInput = "" },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Clear", modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    } else null,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
                     keyboardActions = KeyboardActions(onGo = { navigateTo(addressInput) }),
                     shape = RoundedCornerShape(99.dp),
                     modifier = Modifier.weight(1f)
                 )
-                IconButton(onClick = { webViewRef?.reload() }, modifier = Modifier.size(36.dp)) {
+                IconButton(
+                    onClick = {
+                        if (activeTab.url.isNotBlank()) {
+                            webViews[activeTab.id]?.reload()
+                        }
+                    },
+                    modifier = Modifier.size(36.dp)
+                ) {
                     Icon(Icons.Rounded.Refresh, contentDescription = "Reload")
                 }
             }
@@ -324,14 +462,14 @@ fun BrowserScreen(
                     leadingIcon = { Icon(Icons.Rounded.Shield, null, Modifier.size(16.dp)) }
                 )
                 FilterChip(
-                    selected = desktopMode,
+                    selected = activeTab.desktopMode,
                     onClick = {
-                        desktopMode = !desktopMode
-                        webViewRef?.let { wv ->
-                            wv.settings.userAgentString = if (desktopMode) {
-                                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-                            } else null
-                            wv.reload()
+                        val nextDesktop = !activeTab.desktopMode
+                        activeTab.desktopMode = nextDesktop
+                        webViews[activeTab.id]?.let { wv ->
+                            wv.settings.userAgentString = if (nextDesktop) DESKTOP_USER_AGENT else null
+                            activeTab.cachedUserAgent = runCatching { wv.settings.userAgentString.orEmpty() }.getOrDefault("")
+                            if (activeTab.url.isNotBlank()) wv.reload()
                         }
                     },
                     label = { Text("Desktop") },
@@ -339,14 +477,16 @@ fun BrowserScreen(
                 )
                 IconButton(
                     onClick = {
-                        val curUrl = webViewRef?.url ?: addressInput
+                        val curUrl = activeTab.url.ifBlank { addressInput.trim() }
+                        if (curUrl.isBlank()) return@IconButton
                         val existing = bookmarks.firstOrNull { it.url == curUrl }
                         if (existing != null) onDeleteBookmark(existing.id)
-                        else onAddBookmark(pageTitle, curUrl)
+                        else onAddBookmark(activeTab.title, curUrl)
                     },
                     modifier = Modifier.size(34.dp)
                 ) {
-                    val isBookmarked = bookmarks.any { it.url == (webViewRef?.url ?: addressInput) }
+                    val curUrl = activeTab.url.ifBlank { addressInput.trim() }
+                    val isBookmarked = curUrl.isNotBlank() && bookmarks.any { it.url == curUrl }
                     Icon(
                         if (isBookmarked) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
                         contentDescription = "Bookmark"
@@ -355,78 +495,65 @@ fun BrowserScreen(
                 IconButton(onClick = { showBookmarksSheet = true }, modifier = Modifier.size(34.dp)) {
                     Icon(Icons.Rounded.History, contentDescription = "Bookmarks & History")
                 }
-                IconButton(onClick = { webViewRef?.goForward() }, modifier = Modifier.size(34.dp)) {
+                IconButton(
+                    onClick = { webViews[activeTab.id]?.goForward() },
+                    modifier = Modifier.size(34.dp)
+                ) {
                     Icon(Icons.AutoMirrored.Rounded.ArrowForward, contentDescription = "Forward")
                 }
             }
 
-            if (isLoading && loadProgress in 1..99) {
+            if (activeTab.isLoading && activeTab.progress in 1..99) {
                 LinearProgressIndicator(
-                    progress = { loadProgress / 100f },
+                    progress = { activeTab.progress / 100f },
                     modifier = Modifier.fillMaxWidth()
                 )
             }
 
-            // WebView container
+            // Live multi-tab WebView host container + empty start view
+            val hasLoadedUrl = activeTab.url.isNotBlank()
             Box(modifier = Modifier.weight(1f)) {
                 AndroidView(
                     modifier = Modifier.fillMaxSize(),
                     factory = { ctx ->
-                        createBrowserWebView(
-                            context = ctx,
-                            desktopMode = desktopMode,
-                            adBlockEnabled = { adBlockOn },
-                            sniffMedia = { settings.browserSniffMedia },
-                            onPageStarted = { url ->
-                                isLoading = true
-                                addressInput = url
-                                activeTab.url = url
-                            },
-                            onPageFinished = { url, title ->
-                                isLoading = false
-                                pageTitle = title.ifBlank { url }
-                                activeTab.title = pageTitle
-                                activeTab.url = url
-                                if (!incognitoMode) onAddHistory(pageTitle, url)
-                            },
-                            onProgressChanged = { loadProgress = it },
-                            onDownloadDetected = { url, ua, cd, mime, len ->
-                                handleDetectedDownload(url, ua, cd, mime, len)
-                            },
-                            onMediaSniffed = { url, pageUrl, ua ->
-                                val headers = captureHeaders(url, pageUrl, ua)
-                                val name = HttpHeaderUtils.extractFileName(null, url)
-                                if (sniffedLinks.none { it.url == url }) {
-                                    scope.launch {
-                                        sniffedLinks.add(0, SniffedLink(url, name, null, -1L, headers, pageUrl))
-                                    }
-                                }
-                            }
-                        ).also {
-                            webViewRef = it
-                            it.loadUrl(activeTab.url)
+                        FrameLayout(ctx).apply {
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
                         }
                     },
-                    update = { }
+                    update = { container ->
+                        container.visibility = if (isVisible && hasLoadedUrl) View.VISIBLE else View.GONE
+                        val activeWv = if (hasLoadedUrl) getOrCreateWebView(activeTab) else null
+                        if (activeWv != null && activeWv.parent == null) {
+                            container.addView(
+                                activeWv,
+                                FrameLayout.LayoutParams(
+                                    FrameLayout.LayoutParams.MATCH_PARENT,
+                                    FrameLayout.LayoutParams.MATCH_PARENT
+                                )
+                            )
+                        }
+                        for (i in 0 until container.childCount) {
+                            val child = container.getChildAt(i)
+                            child.visibility = if (isVisible && child === activeWv) View.VISIBLE else View.GONE
+                        }
+                    }
                 )
-            }
-        }
-    }
 
-    DisposableEffect(Unit) {
-        onDispose {
-            if (settings.browserClearOnExit) {
-                runCatching {
-                    webViewRef?.clearCache(true)
-                    CookieManager.getInstance().removeAllCookies(null)
+                if (!hasLoadedUrl) {
+                    EmptyNewTabView(
+                        bookmarks = bookmarks,
+                        onOpenUrl = { url -> navigateTo(url, activeTab) }
+                    )
                 }
             }
-            webViewRef?.destroy()
         }
     }
 
     // Grabbed links sheet
-    if (showSniffedSheet) {
+    if (isVisible && showSniffedSheet) {
         ModalBottomSheet(onDismissRequest = { showSniffedSheet = false }) {
             Column(
                 modifier = Modifier
@@ -493,7 +620,7 @@ fun BrowserScreen(
     }
 
     // Bookmarks & history sheet
-    if (showBookmarksSheet) {
+    if (isVisible && showBookmarksSheet) {
         ModalBottomSheet(onDismissRequest = { showBookmarksSheet = false }) {
             Column(
                 modifier = Modifier
@@ -520,7 +647,7 @@ fun BrowserScreen(
                                     .fillMaxWidth()
                                     .clickable {
                                         showBookmarksSheet = false
-                                        navigateTo(bm.url)
+                                        navigateTo(bm.url, activeTab)
                                     }
                                     .padding(vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically
@@ -544,7 +671,7 @@ fun BrowserScreen(
                                     .fillMaxWidth()
                                     .clickable {
                                         showBookmarksSheet = false
-                                        navigateTo(h.url)
+                                        navigateTo(h.url, activeTab)
                                     }
                                     .padding(vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically
@@ -565,12 +692,68 @@ fun BrowserScreen(
     }
 }
 
+@Composable
+private fun EmptyNewTabView(
+    bookmarks: List<BrowserBookmarkEntity>,
+    onOpenUrl: (String) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(24.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Language,
+            contentDescription = null,
+            modifier = Modifier.size(44.dp),
+            tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.75f)
+        )
+        Spacer(Modifier.height(12.dp))
+        Text(
+            text = "New Tab",
+            style = MaterialTheme.typography.titleLarge,
+            fontWeight = FontWeight.SemiBold
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = "Enter a website URL above to browse and grab download mirrors.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        if (bookmarks.isNotEmpty()) {
+            Spacer(Modifier.height(20.dp))
+            Text(
+                text = "Bookmarks",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(8.dp))
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(bookmarks.take(8), key = { it.id }) { bm ->
+                    FilterChip(
+                        selected = false,
+                        onClick = { onOpenUrl(bm.url) },
+                        label = {
+                            Text(bm.title.take(18), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        },
+                        leadingIcon = { Icon(Icons.Rounded.Bookmark, null, Modifier.size(16.dp)) }
+                    )
+                }
+            }
+        }
+    }
+}
+
 @SuppressLint("SetJavaScriptEnabled")
 private fun createBrowserWebView(
-    context: android.content.Context,
+    context: Context,
     desktopMode: Boolean,
     adBlockEnabled: () -> Boolean,
     sniffMedia: () -> Boolean,
+    currentPageUrl: () -> String,
+    currentUserAgent: () -> String?,
     onPageStarted: (String) -> Unit,
     onPageFinished: (String, String) -> Unit,
     onProgressChanged: (Int) -> Unit,
@@ -581,14 +764,13 @@ private fun createBrowserWebView(
         settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
-            databaseEnabled = true
             builtInZoomControls = true
             displayZoomControls = false
             useWideViewPort = true
             loadWithOverviewMode = true
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             if (desktopMode) {
-                userAgentString = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                userAgentString = DESKTOP_USER_AGENT
             }
         }
         CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
@@ -621,9 +803,7 @@ private fun createBrowserWebView(
                     return WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
                 }
                 if (sniffMedia() && HttpHeaderUtils.isLikelyDownloadUrl(url, request.requestHeaders["Accept"])) {
-                    val pageUrl = runCatching { view?.url.orEmpty() }.getOrDefault("")
-                    val ua = runCatching { view?.settings?.userAgentString }.getOrNull()
-                    onMediaSniffed(url, pageUrl, ua)
+                    onMediaSniffed(url, currentPageUrl(), currentUserAgent())
                 }
                 return super.shouldInterceptRequest(view, request)
             }

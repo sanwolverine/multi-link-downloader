@@ -1,17 +1,20 @@
 package com.mirrorpull.app.ui.navigation
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -22,7 +25,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.zIndex
 import com.mirrorpull.app.core.service.DownloadCoordinator
 import com.mirrorpull.app.core.service.PendingMirrorPrompt
 import com.mirrorpull.app.ui.screens.AddDownloadDialog
@@ -88,75 +93,97 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
             }
         }
     ) { padding ->
+        val browserVisible = selectedTask == null && currentTab == RootTab.BROWSER
         Box(modifier = Modifier.padding(padding)) {
-            if (selectedTask != null) {
-                DownloadDetailScreen(
-                    task = selectedTask,
-                    onBack = { selectedTaskId = null },
-                    onPause = { coordinator.pauseTask(selectedTask.id) },
-                    onResume = { coordinator.startOrResumeTask(selectedTask.id) },
-                    onDelete = { coordinator.removeTask(selectedTask.id) },
-                    onOpenFile = { coordinator.openCompletedFile(selectedTask) },
-                    onExportMetalink = { coordinator.exportMetalink(selectedTask) },
-                    onAddMirror = { url -> coordinator.addMirrorToTaskByUrl(selectedTask.id, url) },
-                    onRemoveMirror = { mid -> coordinator.removeMirror(selectedTask.id, mid) },
-                    onRefreshMirrorInBrowser = { mirror ->
-                        coordinator.requestMirrorRefresh(selectedTask.id, mirror)
+            // Keep BrowserScreen permanently mounted so loaded websites, tabs, scroll state,
+            // cookies/DOM, and grabbed links are preserved when switching between app tabs.
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(if (browserVisible) 1f else -1f)
+                    .graphicsLayer { alpha = if (browserVisible) 1f else 0f }
+            ) {
+                BrowserScreen(
+                    isVisible = browserVisible,
+                    settings = settings,
+                    bookmarks = bookmarks,
+                    history = history,
+                    refreshRequest = refreshRequest,
+                    onCancelRefresh = { coordinator.cancelMirrorRefresh() },
+                    onRefreshCaptured = { url, headers ->
+                        coordinator.completeMirrorRefresh(url, headers)
+                        currentTab = RootTab.DOWNLOADS
                     },
-                    onVerifyChecksum = { algo, hex ->
-                        coordinator.verifyTaskNow(selectedTask.id, algo, hex)
+                    onGrabLink = { url, headers, name ->
+                        scope.launch {
+                            coordinator.submitUrlWithMirrorCheck(url, headers, preferredFileName = name)
+                            currentTab = RootTab.DOWNLOADS
+                        }
                     },
-                    onFetchSidecar = { url ->
-                        coordinator.fetchChecksumFromSidecar(selectedTask.id, url)
+                    onAddBookmark = { title, url ->
+                        scope.launch { coordinator.addBookmark(title, url) }
+                    },
+                    onDeleteBookmark = { id ->
+                        scope.launch { coordinator.deleteBookmark(id) }
+                    },
+                    onAddHistory = { title, url ->
+                        scope.launch { coordinator.addHistory(title, url) }
+                    },
+                    onClearHistory = {
+                        scope.launch { coordinator.clearHistory() }
                     }
                 )
-            } else {
-                when (currentTab) {
-                    RootTab.DOWNLOADS -> DownloadsScreen(
-                        tasks = tasks,
-                        onOpenAddDialog = { showAddDialog = true },
-                        onOpenBrowser = { currentTab = RootTab.BROWSER },
-                        onOpenDetail = { selectedTaskId = it },
-                        onPause = { coordinator.pauseTask(it) },
-                        onResume = { coordinator.startOrResumeTask(it) },
-                        onPauseAll = { coordinator.pauseAll() },
-                        onResumeAll = { coordinator.resumeAll() }
-                    )
-                    RootTab.BROWSER -> BrowserScreen(
-                        settings = settings,
-                        bookmarks = bookmarks,
-                        history = history,
-                        refreshRequest = refreshRequest,
-                        onCancelRefresh = { coordinator.cancelMirrorRefresh() },
-                        onRefreshCaptured = { url, headers ->
-                            coordinator.completeMirrorRefresh(url, headers)
-                            currentTab = RootTab.DOWNLOADS
-                        },
-                        onGrabLink = { url, headers, name ->
-                            scope.launch {
-                                coordinator.submitUrlWithMirrorCheck(url, headers, preferredFileName = name)
-                                currentTab = RootTab.DOWNLOADS
+            }
+
+            if (!browserVisible) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .zIndex(2f),
+                    color = MaterialTheme.colorScheme.background
+                ) {
+                    if (selectedTask != null) {
+                        DownloadDetailScreen(
+                            task = selectedTask,
+                            onBack = { selectedTaskId = null },
+                            onPause = { coordinator.pauseTask(selectedTask.id) },
+                            onResume = { coordinator.startOrResumeTask(selectedTask.id) },
+                            onDelete = { coordinator.removeTask(selectedTask.id) },
+                            onOpenFile = { coordinator.openCompletedFile(selectedTask) },
+                            onExportMetalink = { coordinator.exportMetalink(selectedTask) },
+                            onAddMirror = { url -> coordinator.addMirrorToTaskByUrl(selectedTask.id, url) },
+                            onRemoveMirror = { mid -> coordinator.removeMirror(selectedTask.id, mid) },
+                            onRefreshMirrorInBrowser = { mirror ->
+                                coordinator.requestMirrorRefresh(selectedTask.id, mirror)
+                            },
+                            onVerifyChecksum = { algo, hex ->
+                                coordinator.verifyTaskNow(selectedTask.id, algo, hex)
+                            },
+                            onFetchSidecar = { url ->
+                                coordinator.fetchChecksumFromSidecar(selectedTask.id, url)
                             }
-                        },
-                        onAddBookmark = { title, url ->
-                            scope.launch { coordinator.addBookmark(title, url) }
-                        },
-                        onDeleteBookmark = { id ->
-                            scope.launch { coordinator.deleteBookmark(id) }
-                        },
-                        onAddHistory = { title, url ->
-                            scope.launch { coordinator.addHistory(title, url) }
-                        },
-                        onClearHistory = {
-                            scope.launch { coordinator.clearHistory() }
+                        )
+                    } else {
+                        when (currentTab) {
+                            RootTab.DOWNLOADS -> DownloadsScreen(
+                                tasks = tasks,
+                                onOpenAddDialog = { showAddDialog = true },
+                                onOpenBrowser = { currentTab = RootTab.BROWSER },
+                                onOpenDetail = { selectedTaskId = it },
+                                onPause = { coordinator.pauseTask(it) },
+                                onResume = { coordinator.startOrResumeTask(it) },
+                                onPauseAll = { coordinator.pauseAll() },
+                                onResumeAll = { coordinator.resumeAll() }
+                            )
+                            RootTab.SETTINGS -> SettingsScreen(
+                                settings = settings,
+                                onUpdate = { transform ->
+                                    scope.launch { coordinator.settingsRepository.update(transform) }
+                                }
+                            )
+                            RootTab.BROWSER -> Unit
                         }
-                    )
-                    RootTab.SETTINGS -> SettingsScreen(
-                        settings = settings,
-                        onUpdate = { transform ->
-                            scope.launch { coordinator.settingsRepository.update(transform) }
-                        }
-                    )
+                    }
                 }
             }
         }
