@@ -54,6 +54,7 @@ class SettingsRepository(private val context: Context) {
             prefs[KEY_MAX_CONN_MIRROR] = next.maxConnectionsPerMirror
             prefs[KEY_CHUNK_SIZE_MB] = next.chunkSizeMb
             prefs[KEY_WORK_STEALING] = next.dynamicWorkStealing
+            prefs[KEY_STALL_TIMEOUT_SEC] = next.stallTimeoutSec
             prefs[KEY_SPEED_LIMIT_KBPS] = next.globalSpeedLimitKbps
             prefs[KEY_RETRY_COUNT] = next.retryCount
             prefs[KEY_CONNECT_TIMEOUT] = next.connectTimeoutSec
@@ -71,6 +72,7 @@ class SettingsRepository(private val context: Context) {
             prefs[KEY_DUPLICATE_POLICY] = next.duplicatePolicy.name
             prefs[KEY_DELETE_TEMP] = next.deleteTempOnRemove
             prefs[KEY_MIN_FREE_MB] = next.minFreeSpaceMb
+            prefs[KEY_CUSTOM_TREE_URI] = next.customDownloadTreeUri
 
             prefs[KEY_AUTO_VERIFY] = next.autoVerifyChecksum
             prefs[KEY_DEFAULT_HASH] = next.defaultHashAlgorithm.name
@@ -89,6 +91,7 @@ class SettingsRepository(private val context: Context) {
 
             prefs[KEY_THEME_MODE] = next.themeMode.name
             prefs[KEY_DYNAMIC_COLOR] = next.dynamicColor
+            prefs[KEY_AUTO_CHECK_UPDATES] = next.autoCheckUpdates
         }
     }
 
@@ -105,6 +108,7 @@ class SettingsRepository(private val context: Context) {
         maxConnectionsPerMirror = (this[KEY_MAX_CONN_MIRROR] ?: 2).coerceIn(1, 8),
         chunkSizeMb = this[KEY_CHUNK_SIZE_MB] ?: 2,
         dynamicWorkStealing = this[KEY_WORK_STEALING] ?: true,
+        stallTimeoutSec = (this[KEY_STALL_TIMEOUT_SEC] ?: 4).coerceIn(2, 30),
         globalSpeedLimitKbps = (this[KEY_SPEED_LIMIT_KBPS] ?: 0).coerceAtLeast(0),
         retryCount = (this[KEY_RETRY_COUNT] ?: 5).coerceIn(0, 20),
         connectTimeoutSec = (this[KEY_CONNECT_TIMEOUT] ?: 20).coerceIn(5, 120),
@@ -121,6 +125,7 @@ class SettingsRepository(private val context: Context) {
             ?: DuplicatePolicy.MERGE_AS_MIRROR,
         deleteTempOnRemove = this[KEY_DELETE_TEMP] ?: true,
         minFreeSpaceMb = (this[KEY_MIN_FREE_MB] ?: 200).coerceAtLeast(50),
+        customDownloadTreeUri = this[KEY_CUSTOM_TREE_URI] ?: "",
         autoVerifyChecksum = this[KEY_AUTO_VERIFY] ?: true,
         defaultHashAlgorithm = this[KEY_DEFAULT_HASH]?.let { runCatching { HashAlgorithm.valueOf(it) }.getOrNull() }
             ?: HashAlgorithm.SHA256,
@@ -136,7 +141,8 @@ class SettingsRepository(private val context: Context) {
         vibrateOnComplete = this[KEY_VIBRATE_COMPLETE] ?: true,
         themeMode = this[KEY_THEME_MODE]?.let { runCatching { AppThemeMode.valueOf(it) }.getOrNull() }
             ?: AppThemeMode.SYSTEM,
-        dynamicColor = this[KEY_DYNAMIC_COLOR] ?: true
+        dynamicColor = this[KEY_DYNAMIC_COLOR] ?: true,
+        autoCheckUpdates = this[KEY_AUTO_CHECK_UPDATES] ?: true
     )
 
     companion object {
@@ -150,6 +156,7 @@ class SettingsRepository(private val context: Context) {
         private val KEY_MAX_CONN_MIRROR = intPreferencesKey("max_conn_mirror")
         private val KEY_CHUNK_SIZE_MB = intPreferencesKey("chunk_size_mb")
         private val KEY_WORK_STEALING = booleanPreferencesKey("work_stealing")
+        private val KEY_STALL_TIMEOUT_SEC = intPreferencesKey("stall_timeout_sec")
         private val KEY_SPEED_LIMIT_KBPS = intPreferencesKey("speed_limit_kbps")
         private val KEY_RETRY_COUNT = intPreferencesKey("retry_count")
         private val KEY_CONNECT_TIMEOUT = intPreferencesKey("connect_timeout")
@@ -165,6 +172,7 @@ class SettingsRepository(private val context: Context) {
         private val KEY_DUPLICATE_POLICY = stringPreferencesKey("duplicate_policy")
         private val KEY_DELETE_TEMP = booleanPreferencesKey("delete_temp")
         private val KEY_MIN_FREE_MB = intPreferencesKey("min_free_mb")
+        private val KEY_CUSTOM_TREE_URI = stringPreferencesKey("custom_tree_uri")
         private val KEY_AUTO_VERIFY = booleanPreferencesKey("auto_verify")
         private val KEY_DEFAULT_HASH = stringPreferencesKey("default_hash")
         private val KEY_SAVE_RECEIPT = booleanPreferencesKey("save_receipt")
@@ -179,5 +187,6 @@ class SettingsRepository(private val context: Context) {
         private val KEY_VIBRATE_COMPLETE = booleanPreferencesKey("vibrate_complete")
         private val KEY_THEME_MODE = stringPreferencesKey("theme_mode")
         private val KEY_DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color")
+        private val KEY_AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
     }
 }

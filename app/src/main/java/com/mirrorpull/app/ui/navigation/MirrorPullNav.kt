@@ -2,8 +2,11 @@ package com.mirrorpull.app.ui.navigation
 
 import android.app.Activity
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Download
@@ -12,12 +15,15 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -25,6 +31,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -33,10 +40,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import com.mirrorpull.app.core.service.AppUpdater
 import com.mirrorpull.app.core.service.BatteryOptimizationHelper
 import com.mirrorpull.app.core.service.DownloadCoordinator
 import com.mirrorpull.app.core.service.PendingMirrorPrompt
+import com.mirrorpull.app.core.service.ReleaseUpdateInfo
+import com.mirrorpull.app.ui.components.Formatters
 import com.mirrorpull.app.ui.screens.AddDownloadDialog
 import com.mirrorpull.app.ui.screens.BrowserScreen
 import com.mirrorpull.app.ui.screens.DownloadDetailScreen
@@ -60,8 +72,10 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
 
     val tasks by coordinator.tasks.collectAsState()
     val settings by coordinator.settingsRepository.settings.collectAsState()
+    val hostRules by coordinator.hostRules.collectAsState()
     val mirrorPrompt by coordinator.mirrorPrompt.collectAsState()
     val refreshRequest by coordinator.refreshRequest.collectAsState()
+    val pendingUndo by coordinator.pendingUndoDelete.collectAsState()
     val bookmarks by coordinator.browserDao.observeBookmarks().collectAsState(initial = emptyList())
     val history by coordinator.browserDao.observeHistory().collectAsState(initial = emptyList())
 
@@ -69,6 +83,10 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
     var previousTab by remember { mutableStateOf(RootTab.DOWNLOADS) }
     var selectedTaskId by remember { mutableStateOf<Long?>(null) }
     var showAddDialog by remember { mutableStateOf(false) }
+
+    var availableUpdate by remember { mutableStateOf<ReleaseUpdateInfo?>(null) }
+    var isDownloadingUpdate by remember { mutableStateOf(false) }
+    var updateProgress by remember { mutableFloatStateOf(0f) }
 
     var showBatteryPrompt by remember {
         mutableStateOf(
@@ -84,13 +102,56 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
         }
     }
 
+    fun checkForUpdate(manual: Boolean) {
+        scope.launch {
+            AppUpdater.checkForUpdate(context, respectSkipped = !manual)
+                .onSuccess { info ->
+                    if (info != null) {
+                        availableUpdate = info
+                    } else if (manual) {
+                        snackbarHostState.showSnackbar("MirrorPull is up to date!")
+                    }
+                }
+                .onFailure { err ->
+                    if (manual) {
+                        snackbarHostState.showSnackbar("Update check failed: ${err.message}")
+                    }
+                }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (settings.autoCheckUpdates) {
+            checkForUpdate(manual = false)
+        }
+    }
+
     LaunchedEffect(coordinator) {
         coordinator.messages.collect { msg ->
             snackbarHostState.showSnackbar(msg)
         }
     }
 
-    // Jump to browser automatically when refreshing an expired mirror
+    // Undo Delete Snackbar: delays actual DB + optional file deletion until snackbar dismisses
+    LaunchedEffect(pendingUndo) {
+        val item = pendingUndo ?: return@LaunchedEffect
+        val label = if (item.deleteFile) {
+            "Deleted \"${item.snapshot.fileName}\" & file"
+        } else {
+            "Removed \"${item.snapshot.fileName}\""
+        }
+        val result = snackbarHostState.showSnackbar(
+            message = label,
+            actionLabel = "UNDO",
+            duration = SnackbarDuration.Long
+        )
+        if (result == SnackbarResult.ActionPerformed) {
+            coordinator.undoLastDelete()
+        } else {
+            coordinator.commitPendingDelete()
+        }
+    }
+
     LaunchedEffect(refreshRequest) {
         if (refreshRequest != null) {
             selectedTaskId = null
@@ -100,12 +161,6 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
 
     val selectedTask = selectedTaskId?.let { id -> tasks.firstOrNull { it.id == id } }
 
-    // Global back handling:
-    // 1. In Download Detail -> back to Downloads list
-    // 2. In Browser -> inner BrowserScreen BackHandler goes back in WebView history first;
-    //    if at root of WebView history, switch back to previous tab (or Downloads)
-    // 3. In Settings -> back to Downloads
-    // 4. On Downloads root -> move task to background instead of closing/killing active downloads
     BackHandler(enabled = true) {
         when {
             selectedTask != null -> selectedTaskId = null
@@ -141,8 +196,6 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
     ) { padding ->
         val browserVisible = selectedTask == null && currentTab == RootTab.BROWSER
         Box(modifier = Modifier.padding(padding)) {
-            // Keep BrowserScreen permanently mounted so loaded websites, tabs, scroll state,
-            // cookies/DOM, and grabbed links are preserved when switching between app tabs.
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -193,8 +246,9 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
                             task = selectedTask,
                             onBack = { selectedTaskId = null },
                             onPause = { coordinator.pauseTask(selectedTask.id) },
+                            onStopAndKeep = { coordinator.stopAndKeepTask(selectedTask.id) },
                             onResume = { coordinator.startOrResumeTask(selectedTask.id) },
-                            onDelete = { coordinator.removeTask(selectedTask.id) },
+                            onDelete = { deleteFile -> coordinator.removeTask(selectedTask.id, deleteFile) },
                             onOpenFile = { coordinator.openCompletedFile(selectedTask) },
                             onExportMetalink = { coordinator.exportMetalink(selectedTask) },
                             onAddMirror = { url -> coordinator.addMirrorToTaskByUrl(selectedTask.id, url) },
@@ -217,15 +271,21 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
                                 onOpenBrowser = { navigateToTab(RootTab.BROWSER) },
                                 onOpenDetail = { selectedTaskId = it },
                                 onPause = { coordinator.pauseTask(it) },
+                                onStopAndKeep = { coordinator.stopAndKeepTask(it) },
                                 onResume = { coordinator.startOrResumeTask(it) },
+                                onDelete = { id, deleteFile -> coordinator.removeTask(id, deleteFile) },
                                 onPauseAll = { coordinator.pauseAll() },
                                 onResumeAll = { coordinator.resumeAll() }
                             )
                             RootTab.SETTINGS -> SettingsScreen(
                                 settings = settings,
+                                hostRules = hostRules,
                                 onUpdate = { transform ->
                                     scope.launch { coordinator.settingsRepository.update(transform) }
-                                }
+                                },
+                                onSetHostLimit = { host, max -> coordinator.setManualHostLimit(host, max) },
+                                onRemoveHostLimit = { host -> coordinator.removeHostLimit(host) },
+                                onCheckForUpdate = { checkForUpdate(manual = true) }
                             )
                             RootTab.BROWSER -> Unit
                         }
@@ -233,6 +293,87 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
                 }
             }
         }
+    }
+
+    availableUpdate?.let { info ->
+        AlertDialog(
+            onDismissRequest = { if (!isDownloadingUpdate) availableUpdate = null },
+            title = { Text("Update Available: ${info.tagName}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (info.apkSizeBytes > 0) {
+                        Text(
+                            "APK size: ${Formatters.bytes(info.apkSizeBytes)}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    if (info.notes.isNotBlank()) {
+                        Text(
+                            info.notes.take(400),
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 8,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (isDownloadingUpdate) {
+                        LinearProgressIndicator(
+                            progress = { updateProgress },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Text(
+                            "Downloading & verifying signature… ${(updateProgress * 100).toInt()}%",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    } else {
+                        Text(
+                            "Active downloads will pause safely before installing and can be resumed right after.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !isDownloadingUpdate,
+                    onClick = {
+                        if (!AppUpdater.canInstallPackages(context)) {
+                            AppUpdater.openInstallPermissionSettings(context)
+                            return@Button
+                        }
+                        coordinator.pauseAll()
+                        isDownloadingUpdate = true
+                        updateProgress = 0f
+                        scope.launch {
+                            AppUpdater.downloadAndVerifyUpdate(context, info) { p ->
+                                updateProgress = p
+                            }.onSuccess { apkFile ->
+                                isDownloadingUpdate = false
+                                availableUpdate = null
+                                AppUpdater.launchInstaller(context, apkFile)
+                            }.onFailure { err ->
+                                isDownloadingUpdate = false
+                                snackbarHostState.showSnackbar("Update failed: ${err.message}")
+                            }
+                        }
+                    }
+                ) {
+                    Text(if (AppUpdater.canInstallPackages(context)) "Update Now" else "Allow Installs")
+                }
+            },
+            dismissButton = {
+                if (!isDownloadingUpdate) {
+                    Column {
+                        TextButton(onClick = { availableUpdate = null }) { Text("Later") }
+                        TextButton(onClick = {
+                            AppUpdater.setSkippedTag(context, info.tagName)
+                            availableUpdate = null
+                        }) { Text("Skip ${info.tagName}") }
+                    }
+                }
+            }
+        )
     }
 
     if (showBatteryPrompt) {

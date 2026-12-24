@@ -16,9 +16,12 @@ import android.provider.MediaStore
 import android.webkit.MimeTypeMap
 import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
+import androidx.documentfile.provider.DocumentFile
 import com.mirrorpull.app.MirrorPullApp
 import com.mirrorpull.app.core.engine.ChecksumVerifier
 import com.mirrorpull.app.core.engine.EngineProgressEvent
+import com.mirrorpull.app.core.engine.HostConnectionLimiter
+import com.mirrorpull.app.core.engine.HostConnectionRule
 import com.mirrorpull.app.core.engine.HttpHeaderUtils
 import com.mirrorpull.app.core.engine.MirrorMatcher
 import com.mirrorpull.app.core.engine.MultiMirrorDownloadEngine
@@ -110,8 +113,31 @@ class DownloadCoordinator(
     private val _refreshRequest = MutableStateFlow<RefreshMirrorRequest?>(null)
     val refreshRequest: StateFlow<RefreshMirrorRequest?> = _refreshRequest.asStateFlow()
 
+    private val prefs = context.getSharedPreferences("mirrorpull_prefs", Context.MODE_PRIVATE)
+    private val _hostRules = MutableStateFlow<List<HostConnectionRule>>(emptyList())
+    val hostRules: StateFlow<List<HostConnectionRule>> = _hostRules.asStateFlow()
+
+    val hostLimiter = HostConnectionLimiter(
+        initialRules = loadHostRules(),
+        onChanged = { map ->
+            saveHostRules(map)
+            _hostRules.value = map.values.sortedBy { it.host }
+        }
+    ).also {
+        _hostRules.value = it.snapshot().values.sortedBy { r -> r.host }
+    }
+
+    data class PendingUndoDelete(
+        val snapshot: DownloadTaskSnapshot,
+        val deleteFile: Boolean
+    )
+
+    private val _pendingUndoDelete = MutableStateFlow<PendingUndoDelete?>(null)
+    val pendingUndoDelete: StateFlow<PendingUndoDelete?> = _pendingUndoDelete.asStateFlow()
+
     private val runningHandles = ConcurrentHashMap<Long, MultiMirrorDownloadEngine.RunningTask>()
     private val lastPersistMs = ConcurrentHashMap<Long, Long>()
+    private val lastPersistedChunkCount = ConcurrentHashMap<Long, Int>()
 
     private fun buildHttpClient(): OkHttpClient {
         val s = settingsRepository.settings.value
@@ -407,7 +433,8 @@ class DownloadCoordinator(
             maxConnections = s.maxConnectionsPerMirror,
             colorIndex = 0,
             fingerprintSerialized = probe.fingerprint?.serialize(),
-            etag = probe.etag
+            etag = probe.etag,
+            latencyMs = probe.latencyMs
         )
         val mirrorId = mirrorDao.insert(mirrorEntity)
 
@@ -458,7 +485,8 @@ class DownloadCoordinator(
             maxConnections = s.maxConnectionsPerMirror,
             colorIndex = nextColor,
             fingerprintSerialized = probe.fingerprint?.serialize(),
-            etag = probe.etag
+            etag = probe.etag,
+            latencyMs = probe.latencyMs
         )
         val mirrorId = mirrorDao.insert(mirrorEntity)
         val mirrorModel = mirrorEntity.copy(id = mirrorId).toModel()
@@ -494,7 +522,8 @@ class DownloadCoordinator(
         scope.launch {
             val engine = MultiMirrorDownloadEngine(
                 client = buildHttpClient(),
-                settingsProvider = { settingsRepository.settings.value }
+                settingsProvider = { settingsRepository.settings.value },
+                hostLimiter = hostLimiter
             )
             updateTask(taskId) { it.copy(status = DownloadStatus.DOWNLOADING, errorMessage = null) }
 
@@ -511,15 +540,24 @@ class DownloadCoordinator(
             )
 
             runningHandles.remove(taskId)
+            lastPersistedChunkCount.remove(taskId)
 
             if (finalEvent.status == DownloadStatus.COMPLETED) {
-                downloadDao.markCompleted(taskId, DownloadStatus.COMPLETED.name, finalEvent.downloadedBytes, System.currentTimeMillis())
+                val finalTotal = if (finalEvent.totalBytes > 0L) finalEvent.totalBytes else finalEvent.downloadedBytes
+                downloadDao.markCompleted(
+                    taskId,
+                    DownloadStatus.COMPLETED.name,
+                    finalEvent.downloadedBytes,
+                    finalTotal,
+                    System.currentTimeMillis()
+                )
                 finalEvent.verification?.let { ver ->
                     downloadDao.updateVerification(taskId, ver.status.name, ver.computedHex)
                 }
 
-                // Export completed file into public Downloads/MirrorPull on Android 10+ so it survives app uninstall
-                val exportedUri = exportToPublicDownloadsIfNeeded(task)
+                // Export completed file into SAF folder or public Downloads/MirrorPull on Android 10+
+                val latestTask = _tasks.value.firstOrNull { it.id == taskId } ?: task
+                val exportedUri = exportToPublicDownloadsIfNeeded(latestTask)
                 if (exportedUri != null) {
                     downloadDao.updatePublicUri(taskId, exportedUri.toString())
                     updateTask(taskId) { it.copy(publicUri = exportedUri.toString()) }
@@ -527,13 +565,12 @@ class DownloadCoordinator(
 
                 finalEvent.verification?.let { ver ->
                     if (settingsRepository.settings.value.saveChecksumReceipt && ver.computedHex != null) {
-                        saveChecksumReceipt(task, ver)
+                        saveChecksumReceipt(latestTask, ver)
                     }
                 }
                 if (settingsRepository.settings.value.notifyOnComplete) {
                     notifyComplete(task.fileName, finalEvent.verification)
                 }
-                // Auto-start next queued download
                 _tasks.value.firstOrNull { it.status == DownloadStatus.QUEUED }?.let { queued ->
                     startOrResumeTask(queued.id)
                 }
@@ -567,11 +604,19 @@ class DownloadCoordinator(
             lastPersistMs[taskId] = now
             downloadDao.updateProgress(taskId, event.status.name, event.downloadedBytes, event.errorMessage)
             event.mirrors.forEach { m ->
-                mirrorDao.updateState(m.id, m.status.name, m.bytesDownloaded, m.errorCount, m.lastError)
+                mirrorDao.updateState(m.id, m.status.name, m.bytesDownloaded, m.errorCount, m.lastError, m.latencyMs)
             }
             if (event.chunks.isNotEmpty()) {
-                event.chunks.forEach { c ->
-                    chunkDao.updateChunk(taskId, c.index, c.downloadedBytes, c.mirrorId, c.status.name)
+                val prevCount = lastPersistedChunkCount[taskId] ?: -1
+                if (event.chunks.size != prevCount) {
+                    // Replace full chunk list whenever tail-end splitting added new chunks
+                    chunkDao.deleteForTask(taskId)
+                    chunkDao.insertAll(event.chunks.map { it.toEntity() })
+                    lastPersistedChunkCount[taskId] = event.chunks.size
+                } else {
+                    event.chunks.forEach { c ->
+                        chunkDao.updateChunk(taskId, c.index, c.downloadedBytes, c.mirrorId, c.status.name)
+                    }
                 }
             }
         }
@@ -583,6 +628,10 @@ class DownloadCoordinator(
         scope.launch { downloadDao.updateProgress(taskId, DownloadStatus.PAUSED.name, _tasks.value.firstOrNull { it.id == taskId }?.downloadedBytes ?: 0L, null) }
     }
 
+    fun stopAndKeepTask(taskId: Long) {
+        runningHandles[taskId]?.stopAndKeep()
+    }
+
     fun pauseAll() {
         runningHandles.keys.toList().forEach { pauseTask(it) }
     }
@@ -592,20 +641,51 @@ class DownloadCoordinator(
             .forEach { startOrResumeTask(it.id) }
     }
 
-    fun removeTask(taskId: Long, deleteFile: Boolean = settingsRepository.settings.value.deleteTempOnRemove) {
+    /**
+     * Removes a task immediately from the UI list and queues an undoable deletion.
+     * Actual DB & optional file deletion commits when the Undo Snackbar expires or is replaced.
+     */
+    fun removeTask(taskId: Long, deleteFile: Boolean = false) {
+        commitPendingDelete()
         runningHandles[taskId]?.pauseOrCancel()
         runningHandles.remove(taskId)
-        val task = _tasks.value.firstOrNull { it.id == taskId }
+        val task = _tasks.value.firstOrNull { it.id == taskId } ?: return
         updateTaskList { it.filterNot { item -> item.id == taskId } }
+        _pendingUndoDelete.value = PendingUndoDelete(snapshot = task, deleteFile = deleteFile)
+    }
+
+    fun undoLastDelete() {
+        val pending = _pendingUndoDelete.value ?: return
+        _pendingUndoDelete.value = null
+        updateTaskList { list -> (listOf(pending.snapshot) + list).sortedByDescending { it.createdAt } }
+    }
+
+    fun commitPendingDelete() {
+        val pending = _pendingUndoDelete.value ?: return
+        _pendingUndoDelete.value = null
+        val task = pending.snapshot
         scope.launch {
-            downloadDao.deleteById(taskId)
-            if (deleteFile && task != null) {
+            downloadDao.deleteById(task.id)
+            if (pending.deleteFile) {
                 task.publicUri?.let { raw ->
-                    runCatching { context.contentResolver.delete(Uri.parse(raw), null, null) }
+                    runCatching {
+                        val uri = Uri.parse(raw)
+                        val doc = DocumentFile.fromSingleUri(context, uri)
+                        if (doc?.exists() == true && doc.delete()) return@runCatching
+                        context.contentResolver.delete(uri, null, null)
+                    }
                 }
                 runCatching { File(task.savePath).delete() }
             }
         }
+    }
+
+    fun setManualHostLimit(host: String, maxConnections: Int) {
+        hostLimiter.setManualRule(host, maxConnections)
+    }
+
+    fun removeHostLimit(host: String) {
+        hostLimiter.removeRule(host)
     }
 
     fun removeMirror(taskId: Long, mirrorId: Long) {
@@ -820,19 +900,27 @@ class DownloadCoordinator(
     }
 
     private suspend fun exportToPublicDownloadsIfNeeded(task: DownloadTaskSnapshot): Uri? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
         val source = File(task.savePath)
         if (!source.exists()) return null
 
         return withContext(Dispatchers.IO) {
             val settings = settingsRepository.settings.value
+            val mime = task.mimeType ?: MimeTypeMap.getSingleton()
+                .getMimeTypeFromExtension(source.extension.lowercase()) ?: "application/octet-stream"
+
+            // 1. Custom SAF folder (SD card / USB drive) if configured by user
+            if (settings.customDownloadTreeUri.isNotBlank()) {
+                val safUri = exportToSafTree(source, task.category, mime, settings)
+                if (safUri != null) return@withContext safUri
+            }
+
+            // 2. Android 10+ public Downloads/MirrorPull via MediaStore
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return@withContext null
             val relativePath = if (settings.autoCategorize) {
                 "${Environment.DIRECTORY_DOWNLOADS}/MirrorPull/${task.category.folderName}/"
             } else {
                 "${Environment.DIRECTORY_DOWNLOADS}/MirrorPull/"
             }
-            val mime = task.mimeType ?: MimeTypeMap.getSingleton()
-                .getMimeTypeFromExtension(source.extension.lowercase()) ?: "application/octet-stream"
 
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, source.name)
@@ -860,11 +948,7 @@ class DownloadCoordinator(
                 if (copiedBytes != source.length()) {
                     error("Incomplete export: $copiedBytes / ${source.length()} bytes")
                 }
-                val doneValues = ContentValues().apply {
-                    put(MediaStore.Downloads.IS_PENDING, 0)
-                }
-                resolver.update(uri, doneValues, null, null)
-                // Remove app-private staging copy after verified public export to avoid doubling disk usage
+                resolver.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
                 runCatching { source.delete() }
                 _messages.tryEmit("Saved to $relativePath${source.name}")
                 uri
@@ -875,6 +959,51 @@ class DownloadCoordinator(
             }
         }
     }
+
+    private fun exportToSafTree(
+        source: File,
+        category: FileCategory,
+        mime: String,
+        settings: AppSettings
+    ): Uri? = runCatching {
+        val rootUri = Uri.parse(settings.customDownloadTreeUri)
+        val root = DocumentFile.fromTreeUri(context, rootUri) ?: return@runCatching null
+        val targetDir = if (settings.autoCategorize) {
+            root.findFile(category.folderName) ?: root.createDirectory(category.folderName) ?: root
+        } else root
+        var displayName = source.name
+        if (targetDir.findFile(displayName) != null) {
+            val dot = source.name.lastIndexOf('.')
+            val stem = if (dot > 0) source.name.substring(0, dot) else source.name
+            val ext = if (dot > 0) source.name.substring(dot) else ""
+            var i = 1
+            while (targetDir.findFile("$stem ($i)$ext") != null) i++
+            displayName = "$stem ($i)$ext"
+        }
+        val doc = targetDir.createFile(mime, displayName) ?: return@runCatching null
+        var copied = 0L
+        val out = context.contentResolver.openOutputStream(doc.uri) ?: return@runCatching null
+        out.use { output ->
+            source.inputStream().use { input ->
+                val buf = ByteArray(128 * 1024)
+                while (true) {
+                    val r = input.read(buf)
+                    if (r <= 0) break
+                    output.write(buf, 0, r)
+                    copied += r
+                }
+            }
+        }
+        if (copied != source.length()) {
+            doc.delete()
+            return@runCatching null
+        }
+        runCatching { source.delete() }
+        _messages.tryEmit("Saved to custom folder: $displayName")
+        doc.uri
+    }.onFailure {
+        _messages.tryEmit("Custom folder export failed (${it.message}); falling back to Downloads")
+    }.getOrNull()
 
     private fun hasEnoughStorage(dir: File, expectedBytes: Long, minBufferMb: Int): Boolean {
         return runCatching {
@@ -988,6 +1117,29 @@ class DownloadCoordinator(
         _tasks.value = _tasks.value.map { if (it.id == taskId) transform(it) else it }
     }
 
+    private fun loadHostRules(): Map<String, HostConnectionRule> {
+        val raw = prefs.getString("host_connection_rules", "").orEmpty()
+        if (raw.isBlank()) return emptyMap()
+        return buildMap {
+            raw.lineSequence().forEach { line ->
+                val parts = line.split("|")
+                if (parts.size == 3) {
+                    val host = parts[0].trim()
+                    val max = parts[1].toIntOrNull()?.coerceIn(1, 8) ?: return@forEach
+                    val auto = parts[2] == "1"
+                    if (host.isNotBlank()) put(host, HostConnectionRule(host, max, auto))
+                }
+            }
+        }
+    }
+
+    private fun saveHostRules(rules: Map<String, HostConnectionRule>) {
+        val encoded = rules.values.joinToString("\n") { r ->
+            "${r.host}|${r.maxConnections}|${if (r.isAuto) "1" else "0"}"
+        }
+        prefs.edit().putString("host_connection_rules", encoded).apply()
+    }
+
     private fun MirrorEntity.toModel() = MirrorSource(
         id = id,
         taskId = taskId,
@@ -1002,7 +1154,8 @@ class DownloadCoordinator(
         lastError = lastError,
         colorIndex = colorIndex,
         fingerprint = ProbeFingerprint.deserialize(fingerprintSerialized),
-        etag = etag
+        etag = etag,
+        latencyMs = latencyMs
     )
 
     private fun ChunkEntity.toModel() = ChunkState(

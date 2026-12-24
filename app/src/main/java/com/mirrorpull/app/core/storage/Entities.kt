@@ -59,7 +59,8 @@ data class MirrorEntity(
     val lastError: String? = null,
     val colorIndex: Int = 0,
     val fingerprintSerialized: String? = null,
-    val etag: String? = null
+    val etag: String? = null,
+    val latencyMs: Long? = null
 )
 
 @Entity(

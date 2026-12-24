@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -46,6 +47,7 @@ import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.PrivacyTip
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.Badge
@@ -53,6 +55,7 @@ import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -84,6 +87,9 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.webkit.ProfileStore
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import com.mirrorpull.app.core.engine.HttpHeaderUtils
 import com.mirrorpull.app.core.model.AppSettings
 import com.mirrorpull.app.core.model.SniffedLink
@@ -91,16 +97,20 @@ import com.mirrorpull.app.core.service.RefreshMirrorRequest
 import com.mirrorpull.app.core.storage.BrowserBookmarkEntity
 import com.mirrorpull.app.core.storage.BrowserHistoryEntity
 import com.mirrorpull.app.ui.components.Formatters
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.ByteArrayInputStream
 
 private const val DESKTOP_USER_AGENT =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+private const val PRIVATE_PROFILE_NAME = "mirrorpull_private"
+private const val BG_TAB_IDLE_UNLOAD_MS = 5L * 60L * 1000L // 5 min idle releases background WebView
 
 private class BrowserTab(
     val id: Int,
+    val isPrivate: Boolean = false,
     initialUrl: String = "",
-    initialTitle: String = "New Tab"
+    initialTitle: String = if (isPrivate) "Private Tab" else "New Tab"
 ) {
     var url by mutableStateOf(initialUrl)
     var title by mutableStateOf(initialTitle)
@@ -108,6 +118,8 @@ private class BrowserTab(
     var isLoading by mutableStateOf(false)
     var canGoBack by mutableStateOf(false)
     var desktopMode by mutableStateOf(false)
+    var lastActiveMs: Long = System.currentTimeMillis()
+    var savedBundle: Bundle? = null
     @Volatile var cachedUrl: String = initialUrl
     @Volatile var cachedUserAgent: String = ""
 }
@@ -156,15 +168,41 @@ fun BrowserScreen(
 
     var addressInput by remember { mutableStateOf(activeTab.url) }
     var adBlockOn by remember { mutableStateOf(settings.browserAdBlockEnabled) }
-    val incognitoMode = false
 
     val sniffedLinks = remember { mutableStateListOf<SniffedLink>() }
     var showSniffedSheet by remember { mutableStateOf(false) }
     var showBookmarksSheet by remember { mutableStateOf(false) }
 
-    fun captureHeaders(url: String, pageUrl: String, userAgent: String?): Map<String, String> = buildMap {
-        if (!incognitoMode) {
-            runCatching { CookieManager.getInstance().getCookie(url) }
+    val supportsMultiProfile = remember {
+        WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
+    }
+
+    fun getCookieManagerForTab(tab: BrowserTab): CookieManager {
+        if (tab.isPrivate && supportsMultiProfile) {
+            runCatching {
+                return ProfileStore.getInstance().getOrCreateProfile(PRIVATE_PROFILE_NAME).cookieManager
+            }
+        }
+        return CookieManager.getInstance()
+    }
+
+    fun clearPrivateProfileDataIfNoPrivateTabsLeft() {
+        if (tabs.any { it.isPrivate }) return
+        if (supportsMultiProfile) {
+            runCatching {
+                val store = ProfileStore.getInstance()
+                store.getProfile(PRIVATE_PROFILE_NAME)?.let { profile ->
+                    profile.cookieManager.removeAllCookies(null)
+                    profile.webStorage.deleteAllData()
+                }
+                store.deleteProfile(PRIVATE_PROFILE_NAME)
+            }
+        }
+    }
+
+    fun captureHeaders(tab: BrowserTab, url: String, pageUrl: String, userAgent: String?): Map<String, String> = buildMap {
+        if (!tab.isPrivate || supportsMultiProfile) {
+            runCatching { getCookieManagerForTab(tab).getCookie(url) }
                 .getOrNull()?.takeIf { it.isNotBlank() }?.let { put("Cookie", it) }
         }
         if (pageUrl.startsWith("http")) put("Referer", pageUrl)
@@ -180,13 +218,13 @@ fun BrowserScreen(
         contentLength: Long
     ) {
         val pageUrl = tab.cachedUrl.ifBlank { tab.url }
-        val headers = captureHeaders(url, pageUrl, userAgent ?: tab.cachedUserAgent.ifBlank { null })
+        val headers = captureHeaders(tab, url, pageUrl, userAgent ?: tab.cachedUserAgent.ifBlank { null })
         if (refreshRequest != null) {
             onRefreshCaptured(url, headers)
             return
         }
         val fileName = HttpHeaderUtils.extractFileName(contentDisposition, url)
-        val link = SniffedLink(url, fileName, mimeType, contentLength, headers, pageUrl)
+        val link = SniffedLink(url, fileName, mimeType, contentLength, headers, pageUrl, isPrivate = tab.isPrivate)
         if (sniffedLinks.none { it.url == url }) {
             sniffedLinks.add(0, link)
         }
@@ -197,6 +235,8 @@ fun BrowserScreen(
         webViews[tab.id]?.let { return it }
         return createBrowserWebView(
             context = context,
+            isPrivate = tab.isPrivate,
+            useMultiProfile = tab.isPrivate && supportsMultiProfile,
             desktopMode = tab.desktopMode,
             adBlockEnabled = { adBlockOn },
             sniffMedia = { settings.browserSniffMedia },
@@ -219,30 +259,34 @@ fun BrowserScreen(
                 if (activeTabId == tab.id) {
                     addressInput = url
                 }
-                if (!incognitoMode && url != "about:blank") {
+                if (!tab.isPrivate && url != "about:blank") {
                     onAddHistory(displayTitle, url)
                 }
             },
-            onProgressChanged = { progress ->
-                tab.progress = progress
-            },
-            onHistoryChanged = { canBack ->
-                tab.canGoBack = canBack
-            },
+            onProgressChanged = { progress -> tab.progress = progress },
+            onHistoryChanged = { canBack -> tab.canGoBack = canBack },
             onDownloadDetected = { url, ua, cd, mime, len ->
                 handleDetectedDownload(tab, url, ua, cd, mime, len)
             },
             onMediaSniffed = { url, pageUrl, ua ->
-                val headers = captureHeaders(url, pageUrl, ua)
+                val headers = captureHeaders(tab, url, pageUrl, ua)
                 val name = HttpHeaderUtils.extractFileName(null, url)
                 scope.launch {
                     if (sniffedLinks.none { it.url == url }) {
-                        sniffedLinks.add(0, SniffedLink(url, name, null, -1L, headers, pageUrl))
+                        sniffedLinks.add(0, SniffedLink(url, name, null, -1L, headers, pageUrl, isPrivate = tab.isPrivate))
                     }
                 }
             }
         ).also { wv ->
             tab.cachedUserAgent = runCatching { wv.settings.userAgentString.orEmpty() }.getOrDefault("")
+            // Restore saved state if this tab was evicted to save RAM while idle
+            val saved = tab.savedBundle
+            if (saved != null) {
+                runCatching { wv.restoreState(saved) }
+                tab.savedBundle = null
+            } else if (tab.url.isNotBlank()) {
+                wv.loadUrl(tab.url)
+            }
             webViews[tab.id] = wv
         }
     }
@@ -257,6 +301,8 @@ fun BrowserScreen(
         }
         tab.url = dest
         tab.cachedUrl = dest
+        tab.savedBundle = null
+        tab.lastActiveMs = System.currentTimeMillis()
         if (activeTabId == tab.id) {
             addressInput = dest
         }
@@ -264,24 +310,43 @@ fun BrowserScreen(
     }
 
     fun switchTab(tab: BrowserTab) {
+        activeTab.lastActiveMs = System.currentTimeMillis()
         activeTabId = tab.id
+        tab.lastActiveMs = System.currentTimeMillis()
         addressInput = tab.url
         tab.canGoBack = webViews[tab.id]?.canGoBack() == true
     }
 
-    // Keep address bar in sync when switching tabs
+    // Periodically unload inactive background tabs (idle > 5 min) to save RAM while preserving state
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(60_000L)
+            val now = System.currentTimeMillis()
+            tabs.filter { it.id != activeTabId && !it.isLoading && (now - it.lastActiveMs) > BG_TAB_IDLE_UNLOAD_MS }
+                .forEach { idleTab ->
+                    webViews.remove(idleTab.id)?.let { wv ->
+                        runCatching {
+                            val b = Bundle()
+                            wv.saveState(b)
+                            idleTab.savedBundle = b
+                            (wv.parent as? ViewGroup)?.removeView(wv)
+                            wv.destroy()
+                        }
+                    }
+                }
+        }
+    }
+
     LaunchedEffect(activeTabId) {
         addressInput = activeTab.url
     }
 
-    // If user clicked "Refresh in Browser" on an expired mirror, navigate to its url
     LaunchedEffect(refreshRequest) {
         if (refreshRequest != null) {
             navigateTo(refreshRequest.oldUrl, activeTab)
         }
     }
 
-    // Hardware/gesture back navigates inside the active WebView when the browser tab is visible
     BackHandler(enabled = isVisible && activeTab.canGoBack) {
         val wv = webViews[activeTab.id]
         if (wv?.canGoBack() == true) {
@@ -291,7 +356,6 @@ fun BrowserScreen(
         }
     }
 
-    // Clean up all WebViews only when the root composable is permanently disposed (app exit)
     DisposableEffect(Unit) {
         onDispose {
             if (settings.browserClearOnExit) {
@@ -317,11 +381,7 @@ fun BrowserScreen(
                     onClick = { showSniffedSheet = true },
                     containerColor = MaterialTheme.colorScheme.primary
                 ) {
-                    BadgedBox(
-                        badge = {
-                            Badge { Text("${sniffedLinks.size}") }
-                        }
-                    ) {
+                    BadgedBox(badge = { Badge { Text("${sniffedLinks.size}") } }) {
                         Icon(Icons.Rounded.Download, contentDescription = "Grabbed links")
                     }
                 }
@@ -333,7 +393,6 @@ fun BrowserScreen(
                 .fillMaxSize()
                 .padding(padding)
         ) {
-            // Refresh-expired-mirror banner
             if (refreshRequest != null) {
                 Surface(
                     color = Color(0xFFF59E0B).copy(alpha = 0.2f),
@@ -355,7 +414,7 @@ fun BrowserScreen(
                 }
             }
 
-            // Tab strip
+            // Tab strip with Private Tab support
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -365,6 +424,21 @@ fun BrowserScreen(
                     FilterChip(
                         selected = tab.id == activeTabId,
                         onClick = { switchTab(tab) },
+                        colors = if (tab.isPrivate) {
+                            FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = Color(0xFF7C3AED).copy(alpha = 0.2f)
+                            )
+                        } else FilterChipDefaults.filterChipColors(),
+                        leadingIcon = if (tab.isPrivate) {
+                            {
+                                Icon(
+                                    Icons.Rounded.PrivacyTip,
+                                    contentDescription = "Private tab",
+                                    modifier = Modifier.size(15.dp),
+                                    tint = Color(0xFF7C3AED)
+                                )
+                            }
+                        } else null,
                         label = {
                             Text(tab.title.take(16), maxLines = 1, overflow = TextOverflow.Ellipsis)
                         },
@@ -385,6 +459,7 @@ fun BrowserScreen(
                                                         wv.destroy()
                                                     }
                                                 }
+                                                if (tab.isPrivate) clearPrivateProfileDataIfNoPrivateTabsLeft()
                                                 if (activeTabId == tab.id && tabs.isNotEmpty()) {
                                                     val fallback = tabs[idx.coerceAtMost(tabs.lastIndex)]
                                                     switchTab(fallback)
@@ -410,6 +485,20 @@ fun BrowserScreen(
                         Icon(Icons.Rounded.Add, contentDescription = "New tab")
                     }
                 }
+                item {
+                    IconButton(
+                        onClick = {
+                            val privTab = BrowserTab(id = nextTabId++, isPrivate = true).apply {
+                                desktopMode = settings.browserDesktopMode
+                            }
+                            tabs.add(privTab)
+                            switchTab(privTab)
+                        },
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(Icons.Rounded.PrivacyTip, contentDescription = "New private tab", tint = Color(0xFF7C3AED))
+                    }
+                }
             }
 
             // Address bar + controls
@@ -419,17 +508,14 @@ fun BrowserScreen(
                     .padding(horizontal = 8.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(
-                    onClick = { webViews[activeTab.id]?.goBack() },
-                    modifier = Modifier.size(36.dp)
-                ) {
+                IconButton(onClick = { webViews[activeTab.id]?.goBack() }, modifier = Modifier.size(36.dp)) {
                     Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
                 }
                 OutlinedTextField(
                     value = addressInput,
                     onValueChange = { addressInput = it },
                     singleLine = true,
-                    placeholder = { Text("Enter URL or search") },
+                    placeholder = { Text(if (activeTab.isPrivate) "Private URL or search" else "Enter URL or search") },
                     trailingIcon = if (addressInput.isNotEmpty()) {
                         {
                             IconButton(
@@ -446,11 +532,7 @@ fun BrowserScreen(
                     modifier = Modifier.weight(1f)
                 )
                 IconButton(
-                    onClick = {
-                        if (activeTab.url.isNotBlank()) {
-                            webViews[activeTab.id]?.reload()
-                        }
-                    },
+                    onClick = { if (activeTab.url.isNotBlank()) webViews[activeTab.id]?.reload() },
                     modifier = Modifier.size(36.dp)
                 ) {
                     Icon(Icons.Rounded.Refresh, contentDescription = "Reload")
@@ -505,10 +587,7 @@ fun BrowserScreen(
                 IconButton(onClick = { showBookmarksSheet = true }, modifier = Modifier.size(34.dp)) {
                     Icon(Icons.Rounded.History, contentDescription = "Bookmarks & History")
                 }
-                IconButton(
-                    onClick = { webViews[activeTab.id]?.goForward() },
-                    modifier = Modifier.size(34.dp)
-                ) {
+                IconButton(onClick = { webViews[activeTab.id]?.goForward() }, modifier = Modifier.size(34.dp)) {
                     Icon(Icons.AutoMirrored.Rounded.ArrowForward, contentDescription = "Forward")
                 }
             }
@@ -520,7 +599,6 @@ fun BrowserScreen(
                 )
             }
 
-            // Live multi-tab WebView host container + empty start view
             val hasLoadedUrl = activeTab.url.isNotBlank()
             Box(modifier = Modifier.weight(1f)) {
                 AndroidView(
@@ -554,6 +632,8 @@ fun BrowserScreen(
 
                 if (!hasLoadedUrl) {
                     EmptyNewTabView(
+                        isPrivate = activeTab.isPrivate,
+                        isolatedProfile = supportsMultiProfile,
                         bookmarks = bookmarks,
                         onOpenUrl = { url -> navigateTo(url, activeTab) }
                     )
@@ -562,7 +642,6 @@ fun BrowserScreen(
         }
     }
 
-    // Grabbed links sheet
     if (isVisible && showSniffedSheet) {
         ModalBottomSheet(onDismissRequest = { showSniffedSheet = false }) {
             Column(
@@ -629,7 +708,6 @@ fun BrowserScreen(
         }
     }
 
-    // Bookmarks & history sheet
     if (isVisible && showBookmarksSheet) {
         ModalBottomSheet(onDismissRequest = { showBookmarksSheet = false }) {
             Column(
@@ -704,6 +782,8 @@ fun BrowserScreen(
 
 @Composable
 private fun EmptyNewTabView(
+    isPrivate: Boolean,
+    isolatedProfile: Boolean,
     bookmarks: List<BrowserBookmarkEntity>,
     onOpenUrl: (String) -> Unit
 ) {
@@ -715,24 +795,29 @@ private fun EmptyNewTabView(
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Icon(
-            imageVector = Icons.Rounded.Language,
+            imageVector = if (isPrivate) Icons.Rounded.PrivacyTip else Icons.Rounded.Language,
             contentDescription = null,
             modifier = Modifier.size(44.dp),
-            tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.75f)
+            tint = if (isPrivate) Color(0xFF7C3AED) else MaterialTheme.colorScheme.primary.copy(alpha = 0.75f)
         )
         Spacer(Modifier.height(12.dp))
         Text(
-            text = "New Tab",
+            text = if (isPrivate) "Private Tab" else "New Tab",
             style = MaterialTheme.typography.titleLarge,
             fontWeight = FontWeight.SemiBold
         )
         Spacer(Modifier.height(6.dp))
         Text(
-            text = "Enter a website URL above to browse and grab download mirrors.",
+            text = if (isPrivate) {
+                if (isolatedProfile) "Isolated cookies & storage — cleared when all private tabs close. Nothing saved to history."
+                else "Nothing saved to history. (WebView multi-profile unavailable on this device.)"
+            } else {
+                "Enter a website URL above to browse and grab download mirrors."
+            },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-        if (bookmarks.isNotEmpty()) {
+        if (bookmarks.isNotEmpty() && !isPrivate) {
             Spacer(Modifier.height(20.dp))
             Text(
                 text = "Bookmarks",
@@ -759,6 +844,8 @@ private fun EmptyNewTabView(
 @SuppressLint("SetJavaScriptEnabled")
 private fun createBrowserWebView(
     context: Context,
+    isPrivate: Boolean,
+    useMultiProfile: Boolean,
     desktopMode: Boolean,
     adBlockEnabled: () -> Boolean,
     sniffMedia: () -> Boolean,
@@ -772,6 +859,16 @@ private fun createBrowserWebView(
     onMediaSniffed: (url: String, pageUrl: String, ua: String?) -> Unit
 ): WebView {
     return WebView(context).apply {
+        if (isPrivate && useMultiProfile) {
+            runCatching {
+                WebViewCompat.setProfile(this, PRIVATE_PROFILE_NAME)
+                ProfileStore.getInstance().getOrCreateProfile(PRIVATE_PROFILE_NAME)
+                    .cookieManager.setAcceptThirdPartyCookies(this, true)
+            }
+        } else {
+            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+        }
+
         settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -780,11 +877,13 @@ private fun createBrowserWebView(
             useWideViewPort = true
             loadWithOverviewMode = true
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            if (isPrivate) {
+                cacheMode = WebSettings.LOAD_NO_CACHE
+            }
             if (desktopMode) {
                 userAgentString = DESKTOP_USER_AGENT
             }
         }
-        CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
 
         setDownloadListener(
             DownloadListener { url, userAgent, contentDisposition, mimeType, contentLength ->

@@ -50,17 +50,19 @@ data class EngineProgressEvent(
 
 /**
  * Pure-JVM multi-mirror segmented download engine with:
- * - Dynamic chunk work-stealing across any number of mirrors
+ * - Dynamic chunk work-stealing & tail-end splitting across any number of mirrors
+ * - Stalled-connection detection & automatic reassignment
+ * - Per-host auto-learned & manual connection limits (HTTP 429/503 backoff)
  * - Live mirror addition & expired-link refresh mid-download
- * - Per-mirror & total connection limits
- * - Positional thread-safe FileChannel writes
+ * - Stop-and-keep support for unknown-length / non-resumable streams
+ * - Positional thread-safe FileChannel writes & RTT measurement
  * - Optional boundary spot-checking & bad-mirror quarantine
- * - Single-stream (200 OK) fallback for non-range hosts
  * - Global speed limiter & exponential backoff retries
  */
 class MultiMirrorDownloadEngine(
     private val client: OkHttpClient,
-    private val settingsProvider: () -> AppSettings
+    private val settingsProvider: () -> AppSettings,
+    private val hostLimiter: HostConnectionLimiter = HostConnectionLimiter()
 ) {
 
     class RunningTask internal constructor(
@@ -70,7 +72,8 @@ class MultiMirrorDownloadEngine(
         private val mirrorsMap: ConcurrentHashMap<Long, MutableMirror>,
         private val chunksList: MutableList<MutableChunk>,
         private val spawnMirrorWorkers: (MutableMirror) -> Unit,
-        private val cancelAction: () -> Unit
+        private val cancelAction: () -> Unit,
+        private val stopAndKeepAction: () -> Unit
     ) {
         suspend fun addMirrorLive(mirror: MirrorSource) {
             val mutable = mutex.withLock {
@@ -118,6 +121,10 @@ class MultiMirrorDownloadEngine(
         fun pauseOrCancel() {
             cancelAction()
         }
+
+        fun stopAndKeep() {
+            stopAndKeepAction()
+        }
     }
 
     internal class MutableMirror(initial: MirrorSource) {
@@ -125,6 +132,7 @@ class MultiMirrorDownloadEngine(
         val bytesDownloaded = AtomicLong(initial.bytesDownloaded)
         val windowBytes = AtomicLong(0L)
         @Volatile var speedBps: Long = 0L
+        @Volatile var latencyMs: Long? = initial.latencyMs
         val activeWorkers = AtomicInteger(0)
         val errorCount = AtomicInteger(initial.errorCount)
         @Volatile var lastSampleHashChecked: Boolean = false
@@ -134,19 +142,21 @@ class MultiMirrorDownloadEngine(
             bytesDownloaded = bytesDownloaded.get(),
             speedBytesPerSec = speedBps,
             activeConnections = activeWorkers.get(),
-            errorCount = errorCount.get()
+            errorCount = errorCount.get(),
+            latencyMs = latencyMs
         )
     }
 
     internal class MutableChunk(initial: ChunkState) {
         val index = initial.index
         val startByte = initial.startByte
-        val endByte = initial.endByte
-        val length = (endByte - startByte) + 1L
+        @Volatile var endByte = initial.endByte
+        val length: Long get() = (endByte - startByte) + 1L
         @Volatile var downloadedBytes: Long = initial.downloadedBytes
         @Volatile var mirrorId: Long? = initial.mirrorId
         @Volatile var status: ChunkStatus = initial.status
-        @Volatile var sampleByteOffset: Long = startByte
+        @Volatile var lastProgressMs: Long = System.currentTimeMillis()
+        @Volatile var activeJob: Job? = null
         @Volatile var sampleBytes: ByteArray? = null
 
         fun snapshot(taskId: Long): ChunkState = ChunkState(
@@ -154,7 +164,7 @@ class MultiMirrorDownloadEngine(
             index = index,
             startByte = startByte,
             endByte = endByte,
-            downloadedBytes = downloadedBytes,
+            downloadedBytes = downloadedBytes.coerceAtMost(length),
             mirrorId = mirrorId,
             status = status
         )
@@ -163,17 +173,17 @@ class MultiMirrorDownloadEngine(
     companion object {
         private const val READ_BUFFER_SIZE = 64 * 1024
         private const val SAMPLE_CHECK_BYTES = 4096
+        private const val MIN_SPLIT_REMAINING_BYTES = 256 * 1024L
+        private const val MIN_SPLIT_HALF_BYTES = 128 * 1024L
 
         fun createInitialChunks(taskId: Long, totalBytes: Long, preferredChunkBytes: Long): List<ChunkState> {
             if (totalBytes <= 0L) return emptyList()
-            // For small files (< preferredChunkBytes * 2), pick finer chunks so multi-mirror parallelism shines.
             val dynamicBase = when {
                 totalBytes <= 256 * 1024L -> 64 * 1024L
                 totalBytes <= 4 * 1024 * 1024L -> min(preferredChunkBytes, 256 * 1024L)
                 totalBytes <= 64 * 1024 * 1024L -> min(preferredChunkBytes, 2 * 1024 * 1024L)
                 else -> preferredChunkBytes.coerceAtLeast(1024 * 1024L)
             }
-            // Cap total chunk rows to 1024 so DB persistence stays instant even on 50 GB ISOs
             val minChunkForCap = ceil(totalBytes.toDouble() / 1024.0).toLong()
             val chunkSize = maxOf(dynamicBase, minChunkForCap)
 
@@ -219,10 +229,10 @@ class MultiMirrorDownloadEngine(
             initialChunks
         }
         val chunksList = effectiveChunks.map { chunk ->
-            // Reset any previously in-flight chunks back to PENDING for clean resume
             val resetStatus = if (chunk.status == ChunkStatus.DOWNLOADING) ChunkStatus.PENDING else chunk.status
             MutableChunk(chunk.copy(status = resetStatus))
         }.toMutableList()
+        val nextChunkIndex = AtomicInteger((chunksList.maxOfOrNull { it.index } ?: -1) + 1)
 
         val parentDir = outputFile.parentFile
         if (parentDir != null && !parentDir.exists()) parentDir.mkdirs()
@@ -232,12 +242,14 @@ class MultiMirrorDownloadEngine(
 
         val taskScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val pausedOrCancelled = AtomicBoolean(false)
+        val stopAndKeepFlag = AtomicBoolean(false)
         val totalWindowBytes = AtomicLong(0L)
         var lastEmaSpeed = 0L
         val lastLimiterTime = AtomicLong(System.nanoTime())
         val limiterBytes = AtomicLong(0L)
+        val lastGlobalByteMs = AtomicLong(System.currentTimeMillis())
 
-        fun computeDownloadedTotal(): Long = chunksList.sumOf { it.downloadedBytes }
+        fun computeDownloadedTotal(): Long = chunksList.sumOf { it.downloadedBytes.coerceAtMost(it.length) }
 
         suspend fun emitProgress(
             status: DownloadStatus,
@@ -249,6 +261,7 @@ class MultiMirrorDownloadEngine(
             val eta = if (totalBytes > 0L && speed > 0L && dl < totalBytes) {
                 (totalBytes - dl) / speed
             } else null
+            val snapshotChunks = mutex.withLock { chunksList.map { it.snapshot(taskId) } }
             val event = EngineProgressEvent(
                 status = status,
                 downloadedBytes = dl.coerceAtMost(if (totalBytes > 0) totalBytes else Long.MAX_VALUE),
@@ -256,7 +269,7 @@ class MultiMirrorDownloadEngine(
                 speedBytesPerSec = speed,
                 etaSeconds = eta,
                 mirrors = mirrorsMap.values.map { it.snapshot() }.sortedBy { it.id },
-                chunks = chunksList.map { it.snapshot(taskId) },
+                chunks = snapshotChunks,
                 verification = verification,
                 errorMessage = errorMessage
             )
@@ -274,6 +287,22 @@ class MultiMirrorDownloadEngine(
                 expectedChecksumAlgo = expectedChecksumAlgo,
                 expectedChecksumHex = expectedChecksumHex,
                 settings = settings,
+                pausedOrCancelled = pausedOrCancelled,
+                stopAndKeepFlag = stopAndKeepFlag,
+                onRunningHandleReady = { cancelFn, keepFn ->
+                    onRunningHandleReady?.invoke(
+                        RunningTask(
+                            taskId = taskId,
+                            scope = taskScope,
+                            mutex = mutex,
+                            mirrorsMap = mirrorsMap,
+                            chunksList = chunksList,
+                            spawnMirrorWorkers = {},
+                            cancelAction = cancelFn,
+                            stopAndKeepAction = keepFn
+                        )
+                    )
+                },
                 onEvent = onEvent
             )
         }
@@ -333,7 +362,7 @@ class MultiMirrorDownloadEngine(
                     peerBytes.contentEquals(sample)
                 }
             } catch (_: Exception) {
-                true // Network blip on peer shouldn't wrongly quarantine suspect
+                true
             }
         }
 
@@ -352,6 +381,57 @@ class MultiMirrorDownloadEngine(
             }
         }
 
+        /**
+         * Claims the next pending chunk, or splits the remaining tail of the largest
+         * active chunk if dynamic work stealing is enabled (eliminates slow 99% tails).
+         */
+        suspend fun claimNextChunk(mirror: MutableMirror): MutableChunk? = mutex.withLock {
+            chunksList.firstOrNull {
+                it.status == ChunkStatus.PENDING || it.status == ChunkStatus.FAILED
+            }?.also {
+                it.status = ChunkStatus.DOWNLOADING
+                it.mirrorId = mirror.source.id
+                it.lastProgressMs = System.currentTimeMillis()
+                return@withLock it
+            }
+
+            if (!settingsProvider().dynamicWorkStealing || chunksList.size >= 1024) {
+                return@withLock null
+            }
+
+            val candidate = chunksList
+                .filter { it.status == ChunkStatus.DOWNLOADING }
+                .maxByOrNull { (it.endByte - (it.startByte + it.downloadedBytes)) + 1L }
+                ?: return@withLock null
+
+            val curPos = candidate.startByte + candidate.downloadedBytes
+            val remaining = (candidate.endByte - curPos) + 1L
+            if (remaining < MIN_SPLIT_REMAINING_BYTES) return@withLock null
+
+            val splitStart = curPos + (remaining / 2L)
+            if (splitStart <= curPos + MIN_SPLIT_HALF_BYTES || splitStart > candidate.endByte) {
+                return@withLock null
+            }
+
+            val oldEnd = candidate.endByte
+            candidate.endByte = splitStart - 1L
+            val newChunk = MutableChunk(
+                ChunkState(
+                    taskId = taskId,
+                    index = nextChunkIndex.getAndIncrement(),
+                    startByte = splitStart,
+                    endByte = oldEnd,
+                    downloadedBytes = 0L,
+                    mirrorId = mirror.source.id,
+                    status = ChunkStatus.DOWNLOADING
+                )
+            ).apply {
+                lastProgressMs = System.currentTimeMillis()
+            }
+            chunksList.add(newChunk)
+            newChunk
+        }
+
         fun launchWorker(mirror: MutableMirror) {
             val workerId = jobIdCounter.incrementAndGet()
             val job = taskScope.launch {
@@ -366,15 +446,8 @@ class MultiMirrorDownloadEngine(
                             break
                         }
 
-                        val chunk = mutex.withLock {
-                            chunksList.firstOrNull {
-                                it.status == ChunkStatus.PENDING || it.status == ChunkStatus.FAILED
-                            }?.also {
-                                it.status = ChunkStatus.DOWNLOADING
-                                it.mirrorId = mirror.source.id
-                            }
-                        } ?: break
-
+                        val chunk = claimNextChunk(mirror) ?: break
+                        chunk.activeJob = coroutineContext[Job]
                         mirror.source = mirror.source.copy(status = MirrorStatus.ACTIVE)
 
                         var acquired = false
@@ -396,12 +469,20 @@ class MultiMirrorDownloadEngine(
                                 .get()
                                 .build()
 
+                            val reqStartNs = System.nanoTime()
                             client.newCall(req).execute().use { resp ->
+                                val elapsedMs = (System.nanoTime() - reqStartNs) / 1_000_000L
+                                if (mirror.latencyMs == null || elapsedMs in 1..15_000) {
+                                    val rtt = LatencyUtils.estimateRttMs(elapsedMs, mirror.source.url)
+                                    mirror.latencyMs = mirror.latencyMs?.let { ((it * 0.6) + (rtt * 0.4)).toLong() } ?: rtt
+                                }
+
                                 when {
                                     resp.code == 401 || resp.code == 403 || resp.code == 410 -> {
                                         mutex.withLock {
                                             chunk.status = ChunkStatus.PENDING
                                             chunk.mirrorId = null
+                                            chunk.activeJob = null
                                             mirror.source = mirror.source.copy(
                                                 status = MirrorStatus.EXPIRED,
                                                 lastError = "HTTP ${resp.code} (link expired or forbidden)"
@@ -409,10 +490,16 @@ class MultiMirrorDownloadEngine(
                                         }
                                         return@launch
                                     }
+                                    resp.code == 429 || resp.code == 503 -> {
+                                        // Auto-learn tighter per-host connection limit!
+                                        hostLimiter.recordThrottle(mirror.source.host, mirror.activeWorkers.get())
+                                        throw IOException("HTTP ${resp.code} rate limit from ${mirror.source.host}")
+                                    }
                                     resp.code == 200 -> {
                                         mutex.withLock {
                                             chunk.status = ChunkStatus.PENDING
                                             chunk.mirrorId = null
+                                            chunk.activeJob = null
                                             mirror.source = mirror.source.copy(
                                                 acceptsRanges = false,
                                                 status = MirrorStatus.NO_RANGE,
@@ -445,31 +532,41 @@ class MultiMirrorDownloadEngine(
                                     ) {
                                         break
                                     }
-                                    val maxToRead = min(buffer.size.toLong(), chunk.endByte - pos + 1L).toInt()
+                                    val targetEnd = chunk.endByte
+                                    val maxToRead = min(buffer.size.toLong(), targetEnd - pos + 1L).toInt()
+                                    if (maxToRead <= 0) break
                                     val read = stream.read(buffer, 0, maxToRead)
                                     if (read == -1) break
                                     if (read == 0) continue
 
+                                    val nowMs = System.currentTimeMillis()
+                                    chunk.lastProgressMs = nowMs
+                                    lastGlobalByteMs.set(nowMs)
+
+                                    // Re-check endByte in case another worker split this chunk's tail while reading
+                                    val writeEnd = chunk.endByte
+                                    val allowedWrite = min(read.toLong(), (writeEnd - pos) + 1L).toInt()
+                                    if (allowedWrite <= 0) break
+
                                     if (sampleBuf != null && sampleFilled < sampleBuf.size) {
-                                        val copyLen = min(read, sampleBuf.size - sampleFilled)
+                                        val copyLen = min(allowedWrite, sampleBuf.size - sampleFilled)
                                         System.arraycopy(buffer, 0, sampleBuf, sampleFilled, copyLen)
                                         sampleFilled += copyLen
                                     }
 
-                                    // Thread-safe positional write directly to disjoint byte offset
-                                    val bb = ByteBuffer.wrap(buffer, 0, read)
+                                    val bb = ByteBuffer.wrap(buffer, 0, allowedWrite)
                                     var written = 0
                                     while (bb.hasRemaining()) {
                                         written += channel.write(bb, pos + written)
                                     }
 
-                                    pos += read
+                                    pos += allowedWrite
                                     chunk.downloadedBytes = (pos - chunk.startByte).coerceAtMost(chunk.length)
-                                    mirror.bytesDownloaded.addAndGet(read.toLong())
-                                    mirror.windowBytes.addAndGet(read.toLong())
-                                    totalWindowBytes.addAndGet(read.toLong())
+                                    mirror.bytesDownloaded.addAndGet(allowedWrite.toLong())
+                                    mirror.windowBytes.addAndGet(allowedWrite.toLong())
+                                    totalWindowBytes.addAndGet(allowedWrite.toLong())
 
-                                    applyRateLimit(read)
+                                    applyRateLimit(allowedWrite)
                                 }
 
                                 if (sampleBuf != null && sampleFilled == sampleBuf.size && mirrorsMap.size > 1) {
@@ -482,6 +579,7 @@ class MultiMirrorDownloadEngine(
                                 }
 
                                 mutex.withLock {
+                                    chunk.activeJob = null
                                     if (chunk.downloadedBytes >= chunk.length) {
                                         chunk.status = ChunkStatus.COMPLETED
                                         mirror.errorCount.set(0)
@@ -493,6 +591,7 @@ class MultiMirrorDownloadEngine(
                             }
                         } catch (ce: CancellationException) {
                             mutex.withLock {
+                                chunk.activeJob = null
                                 if (chunk.status == ChunkStatus.DOWNLOADING && chunk.downloadedBytes < chunk.length) {
                                     chunk.status = ChunkStatus.PENDING
                                     chunk.mirrorId = null
@@ -503,6 +602,7 @@ class MultiMirrorDownloadEngine(
                             val errors = mirror.errorCount.incrementAndGet()
                             val maxRetries = settingsProvider().retryCount
                             mutex.withLock {
+                                chunk.activeJob = null
                                 if (chunk.status == ChunkStatus.DOWNLOADING && chunk.downloadedBytes < chunk.length) {
                                     chunk.status = ChunkStatus.PENDING
                                     chunk.mirrorId = null
@@ -515,6 +615,7 @@ class MultiMirrorDownloadEngine(
                             if (errors > maxRetries) break
                             delay((300L * errors).coerceAtMost(5000L))
                         } finally {
+                            chunk.activeJob = null
                             if (acquired) totalSemaphore.release()
                         }
                     }
@@ -532,10 +633,11 @@ class MultiMirrorDownloadEngine(
 
         fun spawnMirrorWorkers(mirror: MutableMirror) {
             if (!mirror.source.acceptsRanges) return
-            val perMirror = min(
+            val settingMax = min(
                 mirror.source.maxConnections.coerceAtLeast(1),
                 settingsProvider().maxConnectionsPerMirror.coerceAtLeast(1)
             )
+            val perMirror = hostLimiter.getMaxConnections(mirror.source.host, settingMax)
             val needed = (perMirror - mirror.activeWorkers.get()).coerceAtLeast(0)
             repeat(needed) {
                 launchWorker(mirror)
@@ -552,11 +654,15 @@ class MultiMirrorDownloadEngine(
             cancelAction = {
                 pausedOrCancelled.set(true)
                 activeJobs.values.forEach { it.cancel() }
+            },
+            stopAndKeepAction = {
+                pausedOrCancelled.set(true)
+                stopAndKeepFlag.set(true)
+                activeJobs.values.forEach { it.cancel() }
             }
         )
         onRunningHandleReady?.invoke(handle)
 
-        // Periodic speed & progress reporter
         val reporterJob = taskScope.launch {
             var lastTick = System.currentTimeMillis()
             while (isActive && !allFinished.get()) {
@@ -575,6 +681,28 @@ class MultiMirrorDownloadEngine(
             }
         }
 
+        // Stalled-connection watchdog: drops quiet workers while other connections are flowing
+        val watchdogJob = taskScope.launch {
+            while (isActive && !allFinished.get() && !pausedOrCancelled.get()) {
+                delay(1000L)
+                val stallMs = settingsProvider().stallTimeoutSec.coerceAtLeast(2) * 1000L
+                val now = System.currentTimeMillis()
+                val peersFlowing = (now - lastGlobalByteMs.get()) < 1500L
+                if (!peersFlowing) continue
+                mutex.withLock {
+                    chunksList.forEach { chunk ->
+                        if (chunk.status == ChunkStatus.DOWNLOADING && (now - chunk.lastProgressMs) > stallMs) {
+                            chunk.activeJob?.cancel()
+                            chunk.activeJob = null
+                            chunk.status = ChunkStatus.PENDING
+                            chunk.mirrorId = null
+                            chunk.lastProgressMs = now
+                        }
+                    }
+                }
+            }
+        }
+
         return try {
             emitProgress(DownloadStatus.DOWNLOADING)
             mirrorsMap.values.forEach { mirror ->
@@ -587,7 +715,6 @@ class MultiMirrorDownloadEngine(
                 }
             }
 
-            // Supervisor loop: wait until all chunks complete, user pauses, or no viable workers remain
             while (true) {
                 if (pausedOrCancelled.get()) {
                     allFinished.set(true)
@@ -595,10 +722,8 @@ class MultiMirrorDownloadEngine(
                     return emitProgress(DownloadStatus.PAUSED)
                 }
                 val doneAll = mutex.withLock { chunksList.all { it.status == ChunkStatus.COMPLETED } }
-                if (doneAll) {
-                    break
-                }
-                // Check if workers stopped while chunks remain (e.g., all mirrors expired/failed)
+                if (doneAll) break
+
                 if (activeJobs.isEmpty()) {
                     val hasViableMirror = mirrorsMap.values.any {
                         it.source.acceptsRanges &&
@@ -617,7 +742,6 @@ class MultiMirrorDownloadEngine(
                         }
                         return emitProgress(DownloadStatus.FAILED, errorMessage = reason)
                     } else {
-                        // Respawn idle viable mirrors for remaining pending chunks
                         mirrorsMap.values.forEach { m ->
                             if (m.source.status == MirrorStatus.IDLE && m.source.acceptsRanges) {
                                 spawnMirrorWorkers(m)
@@ -631,7 +755,6 @@ class MultiMirrorDownloadEngine(
             allFinished.set(true)
             channel.force(true)
 
-            // Final verification pass
             var verification: VerificationResult? = null
             if (settingsProvider().autoVerifyChecksum || !expectedChecksumHex.isNullOrBlank()) {
                 val algo = expectedChecksumAlgo ?: settingsProvider().defaultHashAlgorithm
@@ -654,6 +777,7 @@ class MultiMirrorDownloadEngine(
         } finally {
             allFinished.set(true)
             reporterJob.cancel()
+            watchdogJob.cancel()
             activeJobs.values.forEach { it.cancel() }
             runCatching { channel.close() }
             runCatching { raf.close() }
@@ -669,8 +793,23 @@ class MultiMirrorDownloadEngine(
         expectedChecksumAlgo: HashAlgorithm?,
         expectedChecksumHex: String?,
         settings: AppSettings,
+        pausedOrCancelled: AtomicBoolean,
+        stopAndKeepFlag: AtomicBoolean,
+        onRunningHandleReady: (cancelFn: () -> Unit, keepFn: () -> Unit) -> Unit,
         onEvent: suspend (EngineProgressEvent) -> Unit
     ): EngineProgressEvent {
+        var activeCall: okhttp3.Call? = null
+        onRunningHandleReady(
+            {
+                pausedOrCancelled.set(true)
+                activeCall?.cancel()
+            },
+            {
+                stopAndKeepFlag.set(true)
+                activeCall?.cancel()
+            }
+        )
+
         var lastError: String? = null
         for (mirror in mirrors) {
             try {
@@ -678,7 +817,12 @@ class MultiMirrorDownloadEngine(
                 val req = buildRequest(mirror.source.url, mirror.source.headers, settings.enforceIdentityEncoding)
                     .get()
                     .build()
-                client.newCall(req).execute().use { resp ->
+                val t0 = System.nanoTime()
+                val call = client.newCall(req)
+                activeCall = call
+                call.execute().use { resp ->
+                    val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+                    mirror.latencyMs = LatencyUtils.estimateRttMs(elapsedMs, mirror.source.url)
                     if (resp.code == 401 || resp.code == 403 || resp.code == 410) {
                         mirror.source = mirror.source.copy(status = MirrorStatus.EXPIRED, lastError = "HTTP ${resp.code}")
                         lastError = "HTTP ${resp.code}"
@@ -695,8 +839,12 @@ class MultiMirrorDownloadEngine(
                     val buffer = ByteArray(READ_BUFFER_SIZE)
                     outputFile.outputStream().use { out ->
                         body.byteStream().use { input ->
-                            while (true) {
-                                val read = input.read(buffer)
+                            while (!pausedOrCancelled.get() && !stopAndKeepFlag.get()) {
+                                val read = try {
+                                    input.read(buffer)
+                                } catch (e: IOException) {
+                                    if (pausedOrCancelled.get() || stopAndKeepFlag.get()) -1 else throw e
+                                }
                                 if (read == -1) break
                                 out.write(buffer, 0, read)
                                 downloaded += read
@@ -724,6 +872,18 @@ class MultiMirrorDownloadEngine(
                         }
                     }
                     mirror.source = mirror.source.copy(status = MirrorStatus.IDLE)
+                    if (pausedOrCancelled.get() && !stopAndKeepFlag.get()) {
+                        return EngineProgressEvent(
+                            status = DownloadStatus.PAUSED,
+                            downloadedBytes = downloaded,
+                            totalBytes = knownTotal,
+                            speedBytesPerSec = 0L,
+                            etaSeconds = null,
+                            mirrors = mirrors.map { it.snapshot() },
+                            chunks = emptyList()
+                        ).also { onEvent(it) }
+                    }
+                    val finalTotal = if (stopAndKeepFlag.get() || knownTotal <= 0L) downloaded else knownTotal
                     val verification = if (settings.autoVerifyChecksum || !expectedChecksumHex.isNullOrBlank()) {
                         ChecksumVerifier.verifyFile(outputFile, expectedChecksumAlgo ?: settings.defaultHashAlgorithm, expectedChecksumHex)
                     } else null
@@ -731,7 +891,7 @@ class MultiMirrorDownloadEngine(
                     val event = EngineProgressEvent(
                         status = finalStatus,
                         downloadedBytes = downloaded,
-                        totalBytes = if (knownTotal > 0) knownTotal else downloaded,
+                        totalBytes = finalTotal,
                         speedBytesPerSec = 0L,
                         etaSeconds = 0L,
                         mirrors = mirrors.map { it.snapshot() },
@@ -743,6 +903,29 @@ class MultiMirrorDownloadEngine(
                     return event
                 }
             } catch (e: Exception) {
+                if (stopAndKeepFlag.get()) {
+                    val keptBytes = if (outputFile.exists()) outputFile.length() else 0L
+                    return EngineProgressEvent(
+                        status = DownloadStatus.COMPLETED,
+                        downloadedBytes = keptBytes,
+                        totalBytes = keptBytes,
+                        speedBytesPerSec = 0L,
+                        etaSeconds = 0L,
+                        mirrors = mirrors.map { it.snapshot() },
+                        chunks = emptyList()
+                    ).also { onEvent(it) }
+                }
+                if (pausedOrCancelled.get()) {
+                    return EngineProgressEvent(
+                        status = DownloadStatus.PAUSED,
+                        downloadedBytes = if (outputFile.exists()) outputFile.length() else 0L,
+                        totalBytes = totalBytes,
+                        speedBytesPerSec = 0L,
+                        etaSeconds = null,
+                        mirrors = mirrors.map { it.snapshot() },
+                        chunks = emptyList()
+                    ).also { onEvent(it) }
+                }
                 mirror.source = mirror.source.copy(status = MirrorStatus.FAILED, lastError = e.message)
                 lastError = e.message
             }

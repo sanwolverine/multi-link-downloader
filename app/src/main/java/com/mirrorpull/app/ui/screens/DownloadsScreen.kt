@@ -22,6 +22,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.AudioFile
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Image
@@ -61,6 +62,7 @@ import androidx.compose.ui.unit.dp
 import com.mirrorpull.app.core.model.DownloadStatus
 import com.mirrorpull.app.core.model.DownloadTaskSnapshot
 import com.mirrorpull.app.core.model.FileCategory
+import com.mirrorpull.app.ui.components.DeleteConfirmDialog
 import com.mirrorpull.app.ui.components.Formatters
 import com.mirrorpull.app.ui.components.MultiMirrorProgressBar
 import com.mirrorpull.app.ui.components.StatusPill
@@ -82,11 +84,14 @@ fun DownloadsScreen(
     onOpenBrowser: () -> Unit,
     onOpenDetail: (Long) -> Unit,
     onPause: (Long) -> Unit,
+    onStopAndKeep: (Long) -> Unit,
     onResume: (Long) -> Unit,
+    onDelete: (taskId: Long, deleteFile: Boolean) -> Unit,
     onPauseAll: () -> Unit,
     onResumeAll: () -> Unit
 ) {
     var filter by remember { mutableStateOf(TaskFilter.ALL) }
+    var pendingDeleteTask by remember { mutableStateOf<DownloadTaskSnapshot?>(null) }
 
     val filtered = remember(tasks, filter) {
         when (filter) {
@@ -207,12 +212,25 @@ fun DownloadsScreen(
                             task = task,
                             onClick = { onOpenDetail(task.id) },
                             onPause = { onPause(task.id) },
-                            onResume = { onResume(task.id) }
+                            onStopAndKeep = { onStopAndKeep(task.id) },
+                            onResume = { onResume(task.id) },
+                            onRequestDelete = { pendingDeleteTask = task }
                         )
                     }
                 }
             }
         }
+    }
+
+    pendingDeleteTask?.let { target ->
+        DeleteConfirmDialog(
+            fileName = target.fileName,
+            onConfirm = { deleteFile ->
+                pendingDeleteTask = null
+                onDelete(target.id, deleteFile)
+            },
+            onDismiss = { pendingDeleteTask = null }
+        )
     }
 }
 
@@ -221,7 +239,9 @@ private fun DownloadTaskCard(
     task: DownloadTaskSnapshot,
     onClick: () -> Unit,
     onPause: () -> Unit,
-    onResume: () -> Unit
+    onStopAndKeep: () -> Unit,
+    onResume: () -> Unit,
+    onRequestDelete: () -> Unit
 ) {
     Card(
         modifier = Modifier
@@ -265,7 +285,18 @@ private fun DownloadTaskCard(
                 }
 
                 when (task.status) {
-                    DownloadStatus.DOWNLOADING, DownloadStatus.QUEUED -> {
+                    DownloadStatus.DOWNLOADING -> {
+                        if (task.canStopAndKeep) {
+                            OutlinedButton(onClick = onStopAndKeep) {
+                                Text("Stop & Keep", style = MaterialTheme.typography.labelMedium)
+                            }
+                        } else {
+                            FilledTonalIconButton(onClick = onPause) {
+                                Icon(Icons.Rounded.Pause, contentDescription = "Pause")
+                            }
+                        }
+                    }
+                    DownloadStatus.QUEUED -> {
                         FilledTonalIconButton(onClick = onPause) {
                             Icon(Icons.Rounded.Pause, contentDescription = "Pause")
                         }
@@ -276,6 +307,13 @@ private fun DownloadTaskCard(
                         }
                     }
                     else -> Unit
+                }
+                IconButton(onClick = onRequestDelete) {
+                    Icon(
+                        imageVector = androidx.compose.material.icons.Icons.Rounded.DeleteOutline,
+                        contentDescription = "Delete",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
 

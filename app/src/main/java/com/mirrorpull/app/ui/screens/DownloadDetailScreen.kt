@@ -27,6 +27,7 @@ import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -65,7 +66,9 @@ import com.mirrorpull.app.core.model.HashAlgorithm
 import com.mirrorpull.app.core.model.MirrorSource
 import com.mirrorpull.app.core.model.MirrorStatus
 import com.mirrorpull.app.ui.components.ChunkGridMap
+import com.mirrorpull.app.ui.components.DeleteConfirmDialog
 import com.mirrorpull.app.ui.components.Formatters
+import com.mirrorpull.app.ui.components.LatencyBadge
 import com.mirrorpull.app.ui.components.StatusPill
 import com.mirrorpull.app.ui.components.VerificationChip
 import com.mirrorpull.app.ui.components.mirrorColor
@@ -77,8 +80,9 @@ fun DownloadDetailScreen(
     task: DownloadTaskSnapshot,
     onBack: () -> Unit,
     onPause: () -> Unit,
+    onStopAndKeep: () -> Unit,
     onResume: () -> Unit,
-    onDelete: () -> Unit,
+    onDelete: (deleteFile: Boolean) -> Unit,
     onOpenFile: () -> Unit,
     onExportMetalink: () -> Unit,
     onAddMirror: suspend (url: String) -> String,
@@ -91,6 +95,7 @@ fun DownloadDetailScreen(
     val clipboard = LocalClipboardManager.current
 
     var showAddMirrorDialog by remember { mutableStateOf(false) }
+    var showDeleteDialog by remember { mutableStateOf(false) }
     var mirrorResultText by remember { mutableStateOf<String?>(null) }
     var expectedInput by remember(task.expectedChecksumHex) { mutableStateOf(task.expectedChecksumHex.orEmpty()) }
     var sidecarUrl by remember { mutableStateOf("") }
@@ -118,10 +123,7 @@ fun DownloadDetailScreen(
                     IconButton(onClick = onExportMetalink) {
                         Icon(Icons.Rounded.Share, contentDescription = "Export Metalink")
                     }
-                    IconButton(onClick = {
-                        onDelete()
-                        onBack()
-                    }) {
+                    IconButton(onClick = { showDeleteDialog = true }) {
                         Icon(Icons.Rounded.Delete, contentDescription = "Delete task")
                     }
                 }
@@ -135,7 +137,6 @@ fun DownloadDetailScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Overview card
             item(key = "overview") {
                 Card(
                     shape = RoundedCornerShape(16.dp),
@@ -150,7 +151,7 @@ fun DownloadDetailScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column {
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     "${(task.progress * 100).toInt()}% • ${Formatters.bytes(task.downloadedBytes)}" +
                                         if (task.totalBytes > 0) " / ${Formatters.bytes(task.totalBytes)}" else "",
@@ -164,10 +165,12 @@ fun DownloadDetailScreen(
                                 )
                                 if (task.status == DownloadStatus.COMPLETED) {
                                     Text(
-                                        if (task.publicUri != null) {
-                                            "Saved to Downloads/MirrorPull/${task.category.folderName}"
-                                        } else {
-                                            task.savePath
+                                        when {
+                                            task.publicUri?.startsWith("content://com.android.externalstorage") == true ->
+                                                "Saved to custom folder (SD/USB)"
+                                            task.publicUri != null ->
+                                                "Saved to Downloads/MirrorPull/${task.category.folderName}"
+                                            else -> task.savePath
                                         },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.primary,
@@ -189,7 +192,13 @@ fun DownloadDetailScreen(
                         }
 
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            if (task.status == DownloadStatus.DOWNLOADING || task.status == DownloadStatus.QUEUED) {
+                            if (task.canStopAndKeep) {
+                                Button(onClick = onStopAndKeep, modifier = Modifier.weight(1f)) {
+                                    Icon(Icons.Rounded.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Stop & Keep")
+                                }
+                            } else if (task.status == DownloadStatus.DOWNLOADING || task.status == DownloadStatus.QUEUED) {
                                 Button(onClick = onPause, modifier = Modifier.weight(1f)) {
                                     Icon(Icons.Rounded.Pause, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(6.dp))
@@ -230,7 +239,6 @@ fun DownloadDetailScreen(
                 }
             }
 
-            // Mirror pool header
             item(key = "mirrors-header") {
                 Text(
                     "Mirror Pool (${task.mirrors.size})",
@@ -248,7 +256,6 @@ fun DownloadDetailScreen(
                 )
             }
 
-            // Checksum & Verification card
             item(key = "checksum") {
                 Card(
                     shape = RoundedCornerShape(16.dp),
@@ -348,6 +355,18 @@ fun DownloadDetailScreen(
         }
     }
 
+    if (showDeleteDialog) {
+        DeleteConfirmDialog(
+            fileName = task.fileName,
+            onConfirm = { deleteFile ->
+                showDeleteDialog = false
+                onDelete(deleteFile)
+                onBack()
+            },
+            onDismiss = { showDeleteDialog = false }
+        )
+    }
+
     if (showAddMirrorDialog) {
         var newUrl by remember { mutableStateOf("") }
         AlertDialog(
@@ -426,6 +445,9 @@ private fun MirrorSourceCard(
                     )
                 }
                 StatusPill(mirror.status.name, statusColor)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                LatencyBadge(mirror.host, mirror.latencyMs)
             }
             Text(
                 mirror.url,

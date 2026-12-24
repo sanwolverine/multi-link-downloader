@@ -21,6 +21,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -216,4 +220,79 @@ fun VerificationChip(status: VerificationStatus) {
         VerificationStatus.ERROR -> StatusPill("Verify Error", Color(0xFFF59E0B))
         VerificationStatus.NONE -> Unit
     }
+}
+
+@Composable
+fun LatencyBadge(host: String, latencyMs: Long?) {
+    val tier = com.mirrorpull.app.core.engine.LatencyUtils.classify(host, latencyMs)
+    val label = com.mirrorpull.app.core.engine.LatencyUtils.formatBadge(host, latencyMs) ?: return
+    val color = when (tier) {
+        com.mirrorpull.app.core.engine.LatencyTier.LOCAL -> Color(0xFF6366F1)
+        com.mirrorpull.app.core.engine.LatencyTier.NEAR -> Color(0xFF10B981)
+        com.mirrorpull.app.core.engine.LatencyTier.MEDIUM -> Color(0xFFF59E0B)
+        com.mirrorpull.app.core.engine.LatencyTier.FAR -> Color(0xFFEF4444)
+        com.mirrorpull.app.core.engine.LatencyTier.UNKNOWN -> Color(0xFF64748B)
+    }
+    StatusPill(label, color)
+}
+
+/**
+ * Confirmation dialog shown before deleting any download.
+ * "Also delete downloaded file" ALWAYS defaults to false (unchecked).
+ */
+@Composable
+fun DeleteConfirmDialog(
+    fileName: String,
+    onConfirm: (deleteFile: Boolean) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var deleteFile by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Delete download?") },
+        text = {
+            androidx.compose.foundation.layout.Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    "Remove \"$fileName\" from your download list?",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    androidx.compose.material3.Checkbox(
+                        checked = deleteFile,
+                        onCheckedChange = { deleteFile = it }
+                    )
+                    Text(
+                        "Also delete downloaded file from device",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            androidx.compose.material3.Button(
+                onClick = { onConfirm(deleteFile) },
+                colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                    containerColor = Color(0xFFEF4444),
+                    contentColor = Color.White
+                )
+            ) {
+                Text("Delete")
+            }
+        },
+        dismissButton = {
+            androidx.compose.material3.TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
 }

@@ -135,7 +135,8 @@ data class UrlProbeResult(
     val serverDigestHex: String?,
     val fingerprint: ProbeFingerprint?,
     val headers: Map<String, String> = emptyMap(),
-    val httpStatus: Int = 200
+    val httpStatus: Int = 200,
+    val latencyMs: Long? = null
 ) {
     val host: String
         get() = runCatching { URI(finalUrl).host ?: finalUrl }.getOrDefault(finalUrl)
@@ -173,7 +174,8 @@ data class MirrorSource(
     val lastError: String? = null,
     val colorIndex: Int = 0,
     val fingerprint: ProbeFingerprint? = null,
-    val etag: String? = null
+    val etag: String? = null,
+    val latencyMs: Long? = null
 )
 
 data class ChunkState(
@@ -228,6 +230,10 @@ data class DownloadTaskSnapshot(
 
     val activeMirrorCount: Int
         get() = mirrors.count { it.status == MirrorStatus.ACTIVE }
+
+    val canStopAndKeep: Boolean
+        get() = status == DownloadStatus.DOWNLOADING &&
+            (totalBytes <= 0L || mirrors.none { it.acceptsRanges })
 }
 
 data class SniffedLink(
@@ -237,7 +243,8 @@ data class SniffedLink(
     val contentLength: Long,
     val headers: Map<String, String>,
     val pageUrl: String,
-    val detectedAt: Long = System.currentTimeMillis()
+    val detectedAt: Long = System.currentTimeMillis(),
+    val isPrivate: Boolean = false
 )
 
 data class AppSettings(
@@ -254,6 +261,7 @@ data class AppSettings(
     val maxConnectionsPerMirror: Int = 2,
     val chunkSizeMb: Int = 2, // 0 = Dynamic
     val dynamicWorkStealing: Boolean = true,
+    val stallTimeoutSec: Int = 4, // Drop & reassign quiet connections when peers are flowing
     val globalSpeedLimitKbps: Int = 0, // 0 = Unlimited
     val retryCount: Int = 5,
     val connectTimeoutSec: Int = 20,
@@ -273,6 +281,7 @@ data class AppSettings(
     val duplicatePolicy: DuplicatePolicy = DuplicatePolicy.MERGE_AS_MIRROR,
     val deleteTempOnRemove: Boolean = true,
     val minFreeSpaceMb: Int = 200,
+    val customDownloadTreeUri: String = "",
 
     // Integrity & Verification
     val autoVerifyChecksum: Boolean = true,
@@ -292,9 +301,10 @@ data class AppSettings(
     val notifyOnComplete: Boolean = true,
     val vibrateOnComplete: Boolean = true,
 
-    // Appearance
+    // Appearance & Updates
     val themeMode: AppThemeMode = AppThemeMode.SYSTEM,
-    val dynamicColor: Boolean = true
+    val dynamicColor: Boolean = true,
+    val autoCheckUpdates: Boolean = true
 ) {
     val chunkSizeBytes: Long
         get() = if (chunkSizeMb <= 0) 2L * 1024 * 1024 else chunkSizeMb.toLong() * 1024 * 1024

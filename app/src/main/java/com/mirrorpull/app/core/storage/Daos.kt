@@ -18,7 +18,7 @@ interface DownloadDao {
     @Query("SELECT * FROM downloads WHERE id = :id")
     suspend fun getDownloadById(id: Long): DownloadEntity?
 
-    @Insert
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(entity: DownloadEntity): Long
 
     @Update
@@ -36,8 +36,8 @@ interface DownloadDao {
     @Query("UPDATE downloads SET expectedChecksumAlgo = :algo, expectedChecksumHex = :hex WHERE id = :id")
     suspend fun updateExpectedChecksum(id: Long, algo: String?, hex: String?)
 
-    @Query("UPDATE downloads SET status = :status, downloadedBytes = :downloadedBytes, completedAt = :completedAt, errorMessage = NULL WHERE id = :id")
-    suspend fun markCompleted(id: Long, status: String, downloadedBytes: Long, completedAt: Long)
+    @Query("UPDATE downloads SET status = :status, downloadedBytes = :downloadedBytes, totalBytes = :totalBytes, completedAt = :completedAt, errorMessage = NULL WHERE id = :id")
+    suspend fun markCompleted(id: Long, status: String, downloadedBytes: Long, totalBytes: Long, completedAt: Long)
 
     @Query("UPDATE downloads SET publicUri = :publicUri WHERE id = :id")
     suspend fun updatePublicUri(id: Long, publicUri: String?)
@@ -54,14 +54,17 @@ interface MirrorDao {
     @Query("SELECT * FROM mirrors WHERE id = :id")
     suspend fun getMirrorById(id: Long): MirrorEntity?
 
-    @Insert
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(mirror: MirrorEntity): Long
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(mirrors: List<MirrorEntity>)
 
     @Update
     suspend fun update(mirror: MirrorEntity)
 
-    @Query("UPDATE mirrors SET status = :status, bytesDownloaded = :bytes, errorCount = :errors, lastError = :lastError WHERE id = :id")
-    suspend fun updateState(id: Long, status: String, bytes: Long, errors: Int, lastError: String?)
+    @Query("UPDATE mirrors SET status = :status, bytesDownloaded = :bytes, errorCount = :errors, lastError = :lastError, latencyMs = :latencyMs WHERE id = :id")
+    suspend fun updateState(id: Long, status: String, bytes: Long, errors: Int, lastError: String?, latencyMs: Long?)
 
     @Query("UPDATE mirrors SET url = :newUrl, host = :newHost, headersSerialized = :headers, status = :status, errorCount = 0, lastError = NULL WHERE id = :id")
     suspend fun refreshMirror(id: Long, newUrl: String, newHost: String, headers: String, status: String)

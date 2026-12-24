@@ -65,7 +65,9 @@ class MirrorMatcher(private val client: OkHttpClient) {
             val request = buildBaseRequest(url, headers, enforceIdentityEncoding)
                 .head()
                 .build()
+            val t0 = System.nanoTime()
             client.newCall(request).execute().use { resp ->
+                val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
                 if (!resp.isSuccessful) {
                     // 405 Method Not Allowed / 403 / 501 etc -> fall back to GET Range
                     return null
@@ -90,7 +92,8 @@ class MirrorMatcher(private val client: OkHttpClient) {
                     serverDigestHex = digest?.hex,
                     fingerprint = null,
                     headers = headers,
-                    httpStatus = resp.code
+                    httpStatus = resp.code,
+                    latencyMs = LatencyUtils.estimateRttMs(elapsedMs, finalUrl)
                 )
             }
         } catch (_: Exception) {
@@ -107,7 +110,9 @@ class MirrorMatcher(private val client: OkHttpClient) {
             .header("Range", "bytes=0-0")
             .get()
             .build()
+        val t0 = System.nanoTime()
         client.newCall(request).execute().use { resp ->
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
             if (!resp.isSuccessful && resp.code != 206) {
                 throw IOException("Server returned HTTP ${resp.code} for $url")
             }
@@ -131,7 +136,8 @@ class MirrorMatcher(private val client: OkHttpClient) {
                 serverDigestHex = digest?.hex,
                 fingerprint = null,
                 headers = headers,
-                httpStatus = resp.code
+                httpStatus = resp.code,
+                latencyMs = LatencyUtils.estimateRttMs(elapsedMs, finalUrl)
             )
         }
     }

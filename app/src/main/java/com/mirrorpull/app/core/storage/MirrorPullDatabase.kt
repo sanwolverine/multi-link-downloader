@@ -15,7 +15,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         BrowserBookmarkEntity::class,
         BrowserHistoryEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class MirrorPullDatabase : RoomDatabase() {
@@ -34,6 +34,12 @@ abstract class MirrorPullDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE mirrors ADD COLUMN latencyMs INTEGER DEFAULT NULL")
+            }
+        }
+
         fun getInstance(context: Context): MirrorPullDatabase =
             INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -41,7 +47,7 @@ abstract class MirrorPullDatabase : RoomDatabase() {
                     MirrorPullDatabase::class.java,
                     "mirrorpull.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { INSTANCE = it }
             }
