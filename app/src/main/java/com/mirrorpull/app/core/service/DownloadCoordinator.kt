@@ -1,0 +1,906 @@
+package com.mirrorpull.app.core.service
+
+import android.app.NotificationManager
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.BatteryManager
+import android.os.Environment
+import android.os.StatFs
+import android.webkit.MimeTypeMap
+import androidx.core.app.NotificationCompat
+import androidx.core.content.FileProvider
+import com.mirrorpull.app.MirrorPullApp
+import com.mirrorpull.app.core.engine.ChecksumVerifier
+import com.mirrorpull.app.core.engine.EngineProgressEvent
+import com.mirrorpull.app.core.engine.HttpHeaderUtils
+import com.mirrorpull.app.core.engine.MirrorMatcher
+import com.mirrorpull.app.core.engine.MultiMirrorDownloadEngine
+import com.mirrorpull.app.core.model.AppSettings
+import com.mirrorpull.app.core.model.AutoMatchMode
+import com.mirrorpull.app.core.model.ChunkState
+import com.mirrorpull.app.core.model.DownloadStatus
+import com.mirrorpull.app.core.model.DownloadTaskSnapshot
+import com.mirrorpull.app.core.model.FileCategory
+import com.mirrorpull.app.core.model.HashAlgorithm
+import com.mirrorpull.app.core.model.MirrorMatchResult
+import com.mirrorpull.app.core.model.MirrorSource
+import com.mirrorpull.app.core.model.MirrorStatus
+import com.mirrorpull.app.core.model.ProbeFingerprint
+import com.mirrorpull.app.core.model.UrlProbeResult
+import com.mirrorpull.app.core.model.VerificationResult
+import com.mirrorpull.app.core.model.VerificationStatus
+import com.mirrorpull.app.core.storage.BrowserBookmarkEntity
+import com.mirrorpull.app.core.storage.BrowserHistoryEntity
+import com.mirrorpull.app.core.storage.ChunkEntity
+import com.mirrorpull.app.core.storage.DownloadEntity
+import com.mirrorpull.app.core.storage.HeaderCodec
+import com.mirrorpull.app.core.storage.MetalinkCodec
+import com.mirrorpull.app.core.storage.MirrorEntity
+import com.mirrorpull.app.core.storage.MirrorPullDatabase
+import com.mirrorpull.app.core.storage.SettingsRepository
+import com.mirrorpull.app.core.storage.safeCategory
+import com.mirrorpull.app.core.storage.safeChunkStatus
+import com.mirrorpull.app.core.storage.safeDownloadStatus
+import com.mirrorpull.app.core.storage.safeHashAlgo
+import com.mirrorpull.app.core.storage.safeMirrorStatus
+import com.mirrorpull.app.core.storage.safeVerificationStatus
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.File
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.URI
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+
+sealed class PendingMirrorPrompt {
+    data class MatchFound(
+        val probe: UrlProbeResult,
+        val matches: List<MirrorMatchResult>,
+        val expectedAlgo: HashAlgorithm? = null,
+        val expectedHex: String? = null
+    ) : PendingMirrorPrompt()
+}
+
+data class RefreshMirrorRequest(
+    val taskId: Long,
+    val mirrorId: Long,
+    val host: String,
+    val oldUrl: String
+)
+
+class DownloadCoordinator(
+    private val context: Context,
+    private val database: MirrorPullDatabase,
+    val settingsRepository: SettingsRepository
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val downloadDao = database.downloadDao()
+    private val mirrorDao = database.mirrorDao()
+    private val chunkDao = database.chunkDao()
+    val browserDao = database.browserDao()
+
+    private val _tasks = MutableStateFlow<List<DownloadTaskSnapshot>>(emptyList())
+    val tasks: StateFlow<List<DownloadTaskSnapshot>> = _tasks.asStateFlow()
+
+    private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    val messages: SharedFlow<String> = _messages.asSharedFlow()
+
+    private val _mirrorPrompt = MutableStateFlow<PendingMirrorPrompt?>(null)
+    val mirrorPrompt: StateFlow<PendingMirrorPrompt?> = _mirrorPrompt.asStateFlow()
+
+    private val _refreshRequest = MutableStateFlow<RefreshMirrorRequest?>(null)
+    val refreshRequest: StateFlow<RefreshMirrorRequest?> = _refreshRequest.asStateFlow()
+
+    private val runningHandles = ConcurrentHashMap<Long, MultiMirrorDownloadEngine.RunningTask>()
+    private val lastPersistMs = ConcurrentHashMap<Long, Long>()
+
+    private fun buildHttpClient(): OkHttpClient {
+        val s = settingsRepository.settings.value
+        val builder = OkHttpClient.Builder()
+            .connectTimeout(s.connectTimeoutSec.toLong(), TimeUnit.SECONDS)
+            .readTimeout(s.readTimeoutSec.toLong(), TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .retryOnConnectionFailure(true)
+        if (s.proxyHost.isNotBlank() && s.proxyPort in 1..65535) {
+            builder.proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress(s.proxyHost.trim(), s.proxyPort)))
+        }
+        return builder.build()
+    }
+
+    init {
+        scope.launch { reloadFromDatabase() }
+    }
+
+    suspend fun reloadFromDatabase() {
+        val entities = downloadDao.getAllDownloads()
+        val snapshots = entities.map { entity ->
+            val mirrors = mirrorDao.getMirrorsForTask(entity.id).map { it.toModel() }
+            val chunks = chunkDao.getChunksForTask(entity.id).map { it.toModel() }
+            val restoredStatus = when (val st = safeDownloadStatus(entity.status)) {
+                DownloadStatus.DOWNLOADING, DownloadStatus.PROBING, DownloadStatus.VERIFYING -> DownloadStatus.PAUSED
+                else -> st
+            }
+            DownloadTaskSnapshot(
+                id = entity.id,
+                fileName = entity.fileName,
+                normalizedFileName = entity.normalizedFileName,
+                savePath = entity.savePath,
+                category = safeCategory(entity.category),
+                mimeType = entity.mimeType,
+                totalBytes = entity.totalBytes,
+                downloadedBytes = entity.downloadedBytes,
+                speedBytesPerSec = 0L,
+                etaSeconds = null,
+                status = restoredStatus,
+                mirrors = mirrors,
+                chunks = chunks,
+                expectedChecksumAlgo = safeHashAlgo(entity.expectedChecksumAlgo),
+                expectedChecksumHex = entity.expectedChecksumHex,
+                computedChecksumHex = entity.computedChecksumHex,
+                verificationStatus = safeVerificationStatus(entity.verificationStatus),
+                fingerprint = ProbeFingerprint.deserialize(entity.fingerprintSerialized),
+                errorMessage = entity.errorMessage,
+                createdAt = entity.createdAt,
+                completedAt = entity.completedAt
+            )
+        }
+        _tasks.value = snapshots
+    }
+
+    suspend fun probeUrl(url: String, headers: Map<String, String> = emptyMap()): Result<UrlProbeResult> =
+        runCatching {
+            val s = settingsRepository.settings.value
+            val effectiveHeaders = applyDefaultUserAgent(headers, s)
+            MirrorMatcher(buildHttpClient()).probeUrl(
+                url = url.trim(),
+                headers = effectiveHeaders,
+                sampleBytes = s.byteProbeMode.sampleBytes,
+                enforceIdentityEncoding = s.enforceIdentityEncoding,
+                computeFingerprint = true
+            )
+        }
+
+    /**
+     * Probes a newly submitted URL (e.g., from Browser or Share sheet), automatically checks
+     * existing downloads for matching mirrors, and either merges, asks user, or creates a new task.
+     */
+    suspend fun submitUrlWithMirrorCheck(
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        preferredFileName: String? = null,
+        expectedAlgo: HashAlgorithm? = null,
+        expectedHex: String? = null
+    ) {
+        val trimmed = url.trim()
+        if (trimmed.isBlank()) return
+        val s = settingsRepository.settings.value
+        val effectiveHeaders = applyDefaultUserAgent(headers, s)
+
+        val matcher = MirrorMatcher(buildHttpClient())
+        val probeResult = runCatching {
+            matcher.probeUrl(
+                url = trimmed,
+                headers = effectiveHeaders,
+                sampleBytes = s.byteProbeMode.sampleBytes,
+                enforceIdentityEncoding = s.enforceIdentityEncoding,
+                computeFingerprint = true
+            )
+        }.getOrElse { err ->
+            _messages.tryEmit("Failed to probe URL: ${err.message}")
+            return
+        }
+
+        val finalProbe = if (!preferredFileName.isNullOrBlank()) {
+            val clean = HttpHeaderUtils.sanitizeFileName(preferredFileName)
+            probeResult.copy(fileName = clean, normalizedFileName = HttpHeaderUtils.normalizeFileName(clean))
+        } else probeResult
+
+        // Check existing downloads for mirror matches
+        if (s.autoMatchMode != AutoMatchMode.ALWAYS_SEPARATE) {
+            val matches = matcher.findMatches(
+                candidate = finalProbe,
+                existingTasks = _tasks.value,
+                ignoreNameDiffOnFingerprint = s.ignoreNameDiffOnFingerprint
+            )
+            if (matches.isNotEmpty()) {
+                val top = matches.first()
+                if (s.autoMatchMode == AutoMatchMode.AUTO_MERGE_VERIFIED && top.isSafeToAutoMerge) {
+                    mergeProbeAsMirror(top.targetTaskId, finalProbe)
+                    _messages.tryEmit("Auto-merged mirror (${finalProbe.host}) into ${top.targetFileName}")
+                    return
+                }
+                _mirrorPrompt.value = PendingMirrorPrompt.MatchFound(
+                    probe = finalProbe,
+                    matches = matches,
+                    expectedAlgo = expectedAlgo,
+                    expectedHex = expectedHex
+                )
+                return
+            }
+        }
+
+        createNewTaskFromProbe(finalProbe, expectedAlgo, expectedHex)
+    }
+
+    fun dismissMirrorPrompt() {
+        _mirrorPrompt.value = null
+    }
+
+    fun confirmMergePrompt(targetTaskId: Long) {
+        val prompt = _mirrorPrompt.value as? PendingMirrorPrompt.MatchFound ?: return
+        _mirrorPrompt.value = null
+        scope.launch {
+            mergeProbeAsMirror(targetTaskId, prompt.probe)
+            _messages.tryEmit("Added mirror ${prompt.probe.host} to download pool")
+        }
+    }
+
+    fun confirmCreateSeparateFromPrompt() {
+        val prompt = _mirrorPrompt.value as? PendingMirrorPrompt.MatchFound ?: return
+        _mirrorPrompt.value = null
+        scope.launch {
+            createNewTaskFromProbe(prompt.probe, prompt.expectedAlgo, prompt.expectedHex)
+        }
+    }
+
+    /**
+     * Creates a download task immediately from 1 or more manually pasted URLs.
+     * Multiple URLs are probed and added as mirrors into the same download task!
+     */
+    suspend fun createTaskFromMultipleUrls(
+        urls: List<String>,
+        customFileName: String? = null,
+        expectedAlgo: HashAlgorithm? = null,
+        expectedHex: String? = null
+    ) {
+        val cleanUrls = urls.map { it.trim() }.filter { it.startsWith("http://") || it.startsWith("https://") }.distinct()
+        if (cleanUrls.isEmpty()) {
+            _messages.tryEmit("Please enter at least one valid HTTP/HTTPS URL")
+            return
+        }
+        val s = settingsRepository.settings.value
+        val matcher = MirrorMatcher(buildHttpClient())
+        val firstProbe = runCatching {
+            matcher.probeUrl(
+                url = cleanUrls.first(),
+                headers = applyDefaultUserAgent(emptyMap(), s),
+                sampleBytes = s.byteProbeMode.sampleBytes,
+                enforceIdentityEncoding = s.enforceIdentityEncoding,
+                computeFingerprint = true
+            )
+        }.getOrElse { err ->
+            _messages.tryEmit("Failed to probe primary URL: ${err.message}")
+            return
+        }
+
+        val namedProbe = if (!customFileName.isNullOrBlank()) {
+            val clean = HttpHeaderUtils.sanitizeFileName(customFileName)
+            firstProbe.copy(fileName = clean, normalizedFileName = HttpHeaderUtils.normalizeFileName(clean))
+        } else firstProbe
+
+        val taskId = createNewTaskFromProbe(namedProbe, expectedAlgo, expectedHex, autoStart = false)
+        var mergedCount = 1
+        var rejectedCount = 0
+
+        for (extraUrl in cleanUrls.drop(1)) {
+            val extraProbe = runCatching {
+                matcher.probeUrl(
+                    url = extraUrl,
+                    headers = applyDefaultUserAgent(emptyMap(), s),
+                    sampleBytes = s.byteProbeMode.sampleBytes,
+                    enforceIdentityEncoding = s.enforceIdentityEncoding,
+                    computeFingerprint = true
+                )
+            }.getOrNull()
+            if (extraProbe == null) {
+                rejectedCount++
+                continue
+            }
+            val snapshot = _tasks.value.firstOrNull { it.id == taskId } ?: break
+            val comparison = matcher.compare(extraProbe, snapshot, s.ignoreNameDiffOnFingerprint)
+            if (comparison.sizeMatches && comparison.mimeCompatible && comparison.fingerprintMatches != false && comparison.digestMatches != false) {
+                mergeProbeAsMirror(taskId, extraProbe)
+                mergedCount++
+            } else {
+                rejectedCount++
+            }
+        }
+
+        _messages.tryEmit(
+            if (rejectedCount > 0) "Added task with $mergedCount mirrors ($rejectedCount mismatched URL(s) skipped)"
+            else "Added ${namedProbe.fileName} with $mergedCount mirror(s)"
+        )
+        startOrResumeTask(taskId)
+    }
+
+    suspend fun addMirrorToTaskByUrl(
+        taskId: Long,
+        url: String,
+        headers: Map<String, String> = emptyMap()
+    ): String {
+        val task = _tasks.value.firstOrNull { it.id == taskId } ?: return "Task not found"
+        val s = settingsRepository.settings.value
+        val matcher = MirrorMatcher(buildHttpClient())
+        val probe = runCatching {
+            matcher.probeUrl(
+                url = url.trim(),
+                headers = applyDefaultUserAgent(headers, s),
+                sampleBytes = s.byteProbeMode.sampleBytes,
+                enforceIdentityEncoding = s.enforceIdentityEncoding,
+                computeFingerprint = true
+            )
+        }.getOrElse { return "Probe failed: ${it.message}" }
+
+        if (task.mirrors.any { it.url == probe.finalUrl || it.url == probe.originalUrl }) {
+            return "Mirror already in pool"
+        }
+
+        val check = matcher.compare(probe, task, s.ignoreNameDiffOnFingerprint)
+        if (!check.sizeMatches || !check.mimeCompatible || check.fingerprintMatches == false || check.digestMatches == false) {
+            return "Rejected: ${check.reasons.joinToString("; ")}"
+        }
+
+        mergeProbeAsMirror(taskId, probe)
+        return "Mirror added (${probe.host}): ${check.reasons.joinToString(", ")}"
+    }
+
+    private suspend fun createNewTaskFromProbe(
+        probe: UrlProbeResult,
+        expectedAlgo: HashAlgorithm?,
+        expectedHex: String?,
+        autoStart: Boolean = true
+    ): Long {
+        val s = settingsRepository.settings.value
+        val category = HttpHeaderUtils.categorize(probe.fileName, probe.mimeType)
+        val saveFile = resolveOutputFile(probe.fileName, category, s)
+
+        if (!hasEnoughStorage(saveFile.parentFile ?: context.filesDir, probe.totalBytes, s.minFreeSpaceMb)) {
+            _messages.tryEmit("Low storage warning: less than ${s.minFreeSpaceMb} MB buffer available")
+        }
+
+        val algo = expectedAlgo ?: probe.serverDigestAlgorithm
+        val hex = ChecksumVerifier.normalizeHex(expectedHex) ?: probe.serverDigestHex
+
+        val entity = DownloadEntity(
+            fileName = saveFile.name,
+            normalizedFileName = probe.normalizedFileName,
+            savePath = saveFile.absolutePath,
+            category = category.name,
+            mimeType = probe.mimeType,
+            totalBytes = probe.totalBytes,
+            downloadedBytes = 0L,
+            status = DownloadStatus.QUEUED.name,
+            expectedChecksumAlgo = algo?.name,
+            expectedChecksumHex = hex,
+            fingerprintSerialized = probe.fingerprint?.serialize()
+        )
+        val taskId = downloadDao.insert(entity)
+
+        val mirrorEntity = MirrorEntity(
+            taskId = taskId,
+            url = probe.finalUrl,
+            host = probe.host,
+            headersSerialized = HeaderCodec.encode(probe.headers),
+            acceptsRanges = probe.acceptsRanges,
+            status = MirrorStatus.IDLE.name,
+            maxConnections = s.maxConnectionsPerMirror,
+            colorIndex = 0,
+            fingerprintSerialized = probe.fingerprint?.serialize(),
+            etag = probe.etag
+        )
+        val mirrorId = mirrorDao.insert(mirrorEntity)
+
+        val initialChunks = if (probe.totalBytes > 0 && probe.acceptsRanges) {
+            MultiMirrorDownloadEngine.createInitialChunks(taskId, probe.totalBytes, s.chunkSizeBytes)
+        } else emptyList()
+
+        if (initialChunks.isNotEmpty()) {
+            chunkDao.insertAll(initialChunks.map { it.toEntity() })
+        }
+
+        val snapshot = DownloadTaskSnapshot(
+            id = taskId,
+            fileName = saveFile.name,
+            normalizedFileName = probe.normalizedFileName,
+            savePath = saveFile.absolutePath,
+            category = category,
+            mimeType = probe.mimeType,
+            totalBytes = probe.totalBytes,
+            downloadedBytes = 0L,
+            speedBytesPerSec = 0L,
+            etaSeconds = null,
+            status = DownloadStatus.QUEUED,
+            mirrors = listOf(mirrorEntity.copy(id = mirrorId).toModel()),
+            chunks = initialChunks,
+            expectedChecksumAlgo = algo,
+            expectedChecksumHex = hex,
+            computedChecksumHex = null,
+            verificationStatus = VerificationStatus.NONE,
+            fingerprint = probe.fingerprint
+        )
+        updateTaskList { list -> listOf(snapshot) + list }
+        if (autoStart) startOrResumeTask(taskId)
+        return taskId
+    }
+
+    private suspend fun mergeProbeAsMirror(taskId: Long, probe: UrlProbeResult) {
+        val s = settingsRepository.settings.value
+        val existingTask = _tasks.value.firstOrNull { it.id == taskId } ?: return
+        val nextColor = existingTask.mirrors.size % 8
+        val mirrorEntity = MirrorEntity(
+            taskId = taskId,
+            url = probe.finalUrl,
+            host = probe.host,
+            headersSerialized = HeaderCodec.encode(probe.headers),
+            acceptsRanges = probe.acceptsRanges,
+            status = if (probe.acceptsRanges) MirrorStatus.IDLE.name else MirrorStatus.NO_RANGE.name,
+            maxConnections = s.maxConnectionsPerMirror,
+            colorIndex = nextColor,
+            fingerprintSerialized = probe.fingerprint?.serialize(),
+            etag = probe.etag
+        )
+        val mirrorId = mirrorDao.insert(mirrorEntity)
+        val mirrorModel = mirrorEntity.copy(id = mirrorId).toModel()
+
+        updateTask(taskId) { t ->
+            t.copy(mirrors = t.mirrors + mirrorModel)
+        }
+
+        // If the task is actively running right now, inject this mirror live!
+        runningHandles[taskId]?.addMirrorLive(mirrorModel)
+    }
+
+    fun startOrResumeTask(taskId: Long) {
+        if (runningHandles.containsKey(taskId)) return
+        val s = settingsRepository.settings.value
+        if (!constraintsAllowDownload(s)) {
+            _messages.tryEmit(constraintBlockReason(s))
+            return
+        }
+
+        val task = _tasks.value.firstOrNull { it.id == taskId } ?: return
+        if (task.status == DownloadStatus.COMPLETED) return
+
+        val activeCount = runningHandles.size
+        if (activeCount >= s.maxConcurrentDownloads) {
+            updateTask(taskId) { it.copy(status = DownloadStatus.QUEUED) }
+            _messages.tryEmit("Queued (${s.maxConcurrentDownloads} max active downloads)")
+            return
+        }
+
+        DownloadForegroundService.ensureStarted(context)
+
+        scope.launch {
+            val engine = MultiMirrorDownloadEngine(
+                client = buildHttpClient(),
+                settingsProvider = { settingsRepository.settings.value }
+            )
+            updateTask(taskId) { it.copy(status = DownloadStatus.DOWNLOADING, errorMessage = null) }
+
+            val finalEvent = engine.runDownload(
+                taskId = taskId,
+                outputFile = File(task.savePath),
+                totalBytes = task.totalBytes,
+                initialMirrors = task.mirrors,
+                initialChunks = task.chunks,
+                expectedChecksumAlgo = task.expectedChecksumAlgo,
+                expectedChecksumHex = task.expectedChecksumHex,
+                onRunningHandleReady = { handle -> runningHandles[taskId] = handle },
+                onEvent = { event -> handleEngineEvent(taskId, event) }
+            )
+
+            runningHandles.remove(taskId)
+
+            if (finalEvent.status == DownloadStatus.COMPLETED) {
+                downloadDao.markCompleted(taskId, DownloadStatus.COMPLETED.name, finalEvent.downloadedBytes, System.currentTimeMillis())
+                finalEvent.verification?.let { ver ->
+                    downloadDao.updateVerification(taskId, ver.status.name, ver.computedHex)
+                    if (settingsRepository.settings.value.saveChecksumReceipt && ver.computedHex != null) {
+                        saveChecksumReceipt(task.savePath, ver)
+                    }
+                }
+                if (settingsRepository.settings.value.notifyOnComplete) {
+                    notifyComplete(task.fileName, finalEvent.verification)
+                }
+                // Auto-start next queued download
+                _tasks.value.firstOrNull { it.status == DownloadStatus.QUEUED }?.let { queued ->
+                    startOrResumeTask(queued.id)
+                }
+            }
+        }
+    }
+
+    private suspend fun handleEngineEvent(taskId: Long, event: EngineProgressEvent) {
+        updateTask(taskId) { t ->
+            t.copy(
+                status = event.status,
+                downloadedBytes = event.downloadedBytes,
+                totalBytes = if (event.totalBytes > 0) event.totalBytes else t.totalBytes,
+                speedBytesPerSec = event.speedBytesPerSec,
+                etaSeconds = event.etaSeconds,
+                mirrors = event.mirrors,
+                chunks = event.chunks,
+                computedChecksumHex = event.verification?.computedHex ?: t.computedChecksumHex,
+                verificationStatus = event.verification?.status ?: t.verificationStatus,
+                errorMessage = event.errorMessage,
+                completedAt = if (event.status == DownloadStatus.COMPLETED) System.currentTimeMillis() else t.completedAt
+            )
+        }
+
+        val now = System.currentTimeMillis()
+        val last = lastPersistMs[taskId] ?: 0L
+        val terminal = event.status == DownloadStatus.COMPLETED ||
+            event.status == DownloadStatus.PAUSED ||
+            event.status == DownloadStatus.FAILED
+        if (terminal || now - last >= 1500L) {
+            lastPersistMs[taskId] = now
+            downloadDao.updateProgress(taskId, event.status.name, event.downloadedBytes, event.errorMessage)
+            event.mirrors.forEach { m ->
+                mirrorDao.updateState(m.id, m.status.name, m.bytesDownloaded, m.errorCount, m.lastError)
+            }
+            if (event.chunks.isNotEmpty()) {
+                event.chunks.forEach { c ->
+                    chunkDao.updateChunk(taskId, c.index, c.downloadedBytes, c.mirrorId, c.status.name)
+                }
+            }
+        }
+    }
+
+    fun pauseTask(taskId: Long) {
+        runningHandles[taskId]?.pauseOrCancel()
+        updateTask(taskId) { it.copy(status = DownloadStatus.PAUSED, speedBytesPerSec = 0L, etaSeconds = null) }
+        scope.launch { downloadDao.updateProgress(taskId, DownloadStatus.PAUSED.name, _tasks.value.firstOrNull { it.id == taskId }?.downloadedBytes ?: 0L, null) }
+    }
+
+    fun pauseAll() {
+        runningHandles.keys.toList().forEach { pauseTask(it) }
+    }
+
+    fun resumeAll() {
+        _tasks.value.filter { it.status == DownloadStatus.PAUSED || it.status == DownloadStatus.FAILED }
+            .forEach { startOrResumeTask(it.id) }
+    }
+
+    fun removeTask(taskId: Long, deleteFile: Boolean = settingsRepository.settings.value.deleteTempOnRemove) {
+        runningHandles[taskId]?.pauseOrCancel()
+        runningHandles.remove(taskId)
+        val task = _tasks.value.firstOrNull { it.id == taskId }
+        updateTaskList { it.filterNot { item -> item.id == taskId } }
+        scope.launch {
+            downloadDao.deleteById(taskId)
+            if (deleteFile && task != null) {
+                runCatching { File(task.savePath).delete() }
+            }
+        }
+    }
+
+    fun removeMirror(taskId: Long, mirrorId: Long) {
+        scope.launch {
+            runningHandles[taskId]?.pauseMirror(mirrorId)
+            mirrorDao.deleteById(mirrorId)
+            updateTask(taskId) { t -> t.copy(mirrors = t.mirrors.filterNot { it.id == mirrorId }) }
+        }
+    }
+
+    fun requestMirrorRefresh(taskId: Long, mirror: MirrorSource) {
+        _refreshRequest.value = RefreshMirrorRequest(taskId, mirror.id, mirror.host, mirror.url)
+    }
+
+    fun cancelMirrorRefresh() {
+        _refreshRequest.value = null
+    }
+
+    fun completeMirrorRefresh(newUrl: String, headers: Map<String, String>) {
+        val req = _refreshRequest.value ?: return
+        _refreshRequest.value = null
+        scope.launch {
+            val host = runCatching { URI(newUrl).host ?: req.host }.getOrDefault(req.host)
+            val fullHeaders = applyDefaultUserAgent(headers, settingsRepository.settings.value)
+            mirrorDao.refreshMirror(req.mirrorId, newUrl, host, HeaderCodec.encode(fullHeaders), MirrorStatus.IDLE.name)
+            updateTask(req.taskId) { t ->
+                t.copy(
+                    mirrors = t.mirrors.map { m ->
+                        if (m.id == req.mirrorId) m.copy(
+                            url = newUrl,
+                            host = host,
+                            headers = fullHeaders,
+                            status = MirrorStatus.IDLE,
+                            errorCount = 0,
+                            lastError = null
+                        ) else m
+                    }
+                )
+            }
+            val handle = runningHandles[req.taskId]
+            if (handle != null) {
+                handle.refreshMirrorLive(req.mirrorId, newUrl, host, fullHeaders)
+            } else {
+                startOrResumeTask(req.taskId)
+            }
+            _messages.tryEmit("Refreshed expired mirror ($host)")
+        }
+    }
+
+    suspend fun verifyTaskNow(taskId: Long, algo: HashAlgorithm, expectedHex: String?) {
+        val task = _tasks.value.firstOrNull { it.id == taskId } ?: return
+        val file = File(task.savePath)
+        if (!file.exists()) {
+            _messages.tryEmit("File not found on disk")
+            return
+        }
+        val cleanExpected = ChecksumVerifier.normalizeHex(expectedHex)
+        downloadDao.updateExpectedChecksum(taskId, algo.name, cleanExpected)
+        updateTask(taskId) {
+            it.copy(
+                expectedChecksumAlgo = algo,
+                expectedChecksumHex = cleanExpected,
+                verificationStatus = VerificationStatus.VERIFYING
+            )
+        }
+        val result = ChecksumVerifier.verifyFile(file, algo, cleanExpected)
+        downloadDao.updateVerification(taskId, result.status.name, result.computedHex)
+        updateTask(taskId) {
+            it.copy(
+                computedChecksumHex = result.computedHex,
+                verificationStatus = result.status
+            )
+        }
+        _messages.tryEmit(result.message ?: "Verification finished")
+    }
+
+    suspend fun fetchChecksumFromSidecar(taskId: Long, sidecarUrl: String) {
+        val task = _tasks.value.firstOrNull { it.id == taskId } ?: return
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val req = Request.Builder().url(sidecarUrl.trim()).get().build()
+                buildHttpClient().newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                    resp.body?.string().orEmpty()
+                }
+            }.onSuccess { text ->
+                val parsed = ChecksumVerifier.parseSidecarContent(text, task.fileName)
+                if (parsed == null) {
+                    _messages.tryEmit("Could not parse checksum from sidecar file")
+                } else {
+                    verifyTaskNow(taskId, parsed.algorithm, parsed.hex)
+                }
+            }.onFailure { err ->
+                _messages.tryEmit("Failed to fetch sidecar checksum: ${err.message}")
+            }
+        }
+    }
+
+    fun exportMetalink(task: DownloadTaskSnapshot): File? {
+        return runCatching {
+            val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
+            val outFile = File(exportDir, "${task.fileName}.meta4")
+            outFile.writeText(MetalinkCodec.export(task))
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/metalink4+xml"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(Intent.createChooser(intent, "Export Metalink").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            outFile
+        }.onFailure {
+            _messages.tryEmit("Export failed: ${it.message}")
+        }.getOrNull()
+    }
+
+    fun importMetalinkXml(xml: String) {
+        scope.launch {
+            val files = MetalinkCodec.import(xml)
+            if (files.isEmpty()) {
+                _messages.tryEmit("No valid <file> entries found in Metalink XML")
+                return@launch
+            }
+            files.forEach { file ->
+                createTaskFromMultipleUrls(
+                    urls = file.urls,
+                    customFileName = file.fileName,
+                    expectedAlgo = file.hashAlgorithm,
+                    expectedHex = file.hashHex
+                )
+            }
+        }
+    }
+
+    fun openCompletedFile(task: DownloadTaskSnapshot) {
+        runCatching {
+            val file = File(task.savePath)
+            if (!file.exists()) {
+                _messages.tryEmit("File no longer exists on disk")
+                return
+            }
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            val mime = task.mimeType ?: MimeTypeMap.getSingleton()
+                .getMimeTypeFromExtension(file.extension.lowercase()) ?: "*/*"
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }.onFailure {
+            _messages.tryEmit("No app found to open this file type")
+        }
+    }
+
+    suspend fun addBookmark(title: String, url: String) {
+        browserDao.insertBookmark(BrowserBookmarkEntity(title = title.ifBlank { url }, url = url))
+    }
+
+    suspend fun deleteBookmark(id: Long) {
+        browserDao.deleteBookmark(id)
+    }
+
+    suspend fun addHistory(title: String, url: String) {
+        if (url.isBlank() || url == "about:blank") return
+        browserDao.insertHistory(BrowserHistoryEntity(title = title.ifBlank { url }, url = url))
+    }
+
+    suspend fun clearHistory() {
+        browserDao.clearHistory()
+    }
+
+    private fun resolveOutputFile(fileName: String, category: FileCategory, settings: AppSettings): File {
+        val base = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+            ?: File(context.filesDir, "downloads")
+        val dir = if (settings.autoCategorize) File(base, category.folderName) else base
+        dir.mkdirs()
+        var target = File(dir, fileName)
+        if (target.exists()) {
+            val dot = fileName.lastIndexOf('.')
+            val stem = if (dot > 0) fileName.substring(0, dot) else fileName
+            val ext = if (dot > 0) fileName.substring(dot) else ""
+            var i = 1
+            while (target.exists()) {
+                target = File(dir, "$stem ($i)$ext")
+                i++
+            }
+        }
+        return target
+    }
+
+    private fun hasEnoughStorage(dir: File, expectedBytes: Long, minBufferMb: Int): Boolean {
+        return runCatching {
+            val stat = StatFs(dir.absolutePath)
+            val available = stat.availableBytes
+            val required = (if (expectedBytes > 0) expectedBytes else 0L) + minBufferMb.toLong() * 1024L * 1024L
+            available >= required
+        }.getOrDefault(true)
+    }
+
+    private fun saveChecksumReceipt(filePath: String, result: VerificationResult) {
+        val hex = result.computedHex ?: return
+        val file = File(filePath)
+        val ext = result.algorithm.name.lowercase()
+        runCatching {
+            File("${file.absolutePath}.$ext").writeText("$hex  ${file.name}\n")
+        }
+    }
+
+    private fun notifyComplete(fileName: String, ver: VerificationResult?) {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val subtitle = when (ver?.status) {
+            VerificationStatus.VERIFIED -> "Completed • ${ver.algorithm.displayName} verified"
+            VerificationStatus.MISMATCH -> "Checksum mismatch detected!"
+            else -> "Download completed"
+        }
+        val n = NotificationCompat.Builder(context, MirrorPullApp.CHANNEL_COMPLETED)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle(fileName)
+            .setContentText(subtitle)
+            .setAutoCancel(true)
+            .build()
+        nm.notify((System.currentTimeMillis() % 100000).toInt(), n)
+    }
+
+    private fun constraintsAllowDownload(s: AppSettings): Boolean {
+        if (s.wifiOnly && !isOnUnmeteredWifi()) return false
+        if (s.chargingOnly && !isCharging()) return false
+        if (s.pauseOnLowBattery && isBatteryLow() && !isCharging()) return false
+        return true
+    }
+
+    private fun constraintBlockReason(s: AppSettings): String = when {
+        s.wifiOnly && !isOnUnmeteredWifi() -> "Paused: Wi-Fi only mode is enabled"
+        s.chargingOnly && !isCharging() -> "Paused: Waiting for charger"
+        else -> "Paused: Low battery protection"
+    }
+
+    private fun isOnUnmeteredWifi(): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val active = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(active) ?: return false
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+    }
+
+    private fun batteryIntent(): Intent? =
+        context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+
+    private fun isCharging(): Boolean {
+        val status = batteryIntent()?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: return false
+        return status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+    }
+
+    private fun isBatteryLow(): Boolean {
+        val intent = batteryIntent() ?: return false
+        val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+        val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+        return level >= 0 && scale > 0 && (level * 100 / scale) < 15
+    }
+
+    private fun applyDefaultUserAgent(headers: Map<String, String>, s: AppSettings): Map<String, String> {
+        if (headers.keys.any { it.equals("User-Agent", ignoreCase = true) }) return headers
+        val ua = when (s.userAgentPreset) {
+            "DESKTOP" -> "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            "CUSTOM" -> s.customUserAgent.trim()
+            else -> ""
+        }
+        return if (ua.isNotBlank()) headers + ("User-Agent" to ua) else headers
+    }
+
+    private fun updateTaskList(transform: (List<DownloadTaskSnapshot>) -> List<DownloadTaskSnapshot>) {
+        _tasks.value = transform(_tasks.value)
+    }
+
+    private fun updateTask(taskId: Long, transform: (DownloadTaskSnapshot) -> DownloadTaskSnapshot) {
+        _tasks.value = _tasks.value.map { if (it.id == taskId) transform(it) else it }
+    }
+
+    private fun MirrorEntity.toModel() = MirrorSource(
+        id = id,
+        taskId = taskId,
+        url = url,
+        host = host,
+        headers = HeaderCodec.decode(headersSerialized),
+        acceptsRanges = acceptsRanges,
+        status = safeMirrorStatus(status),
+        bytesDownloaded = bytesDownloaded,
+        maxConnections = maxConnections,
+        errorCount = errorCount,
+        lastError = lastError,
+        colorIndex = colorIndex,
+        fingerprint = ProbeFingerprint.deserialize(fingerprintSerialized),
+        etag = etag
+    )
+
+    private fun ChunkEntity.toModel() = ChunkState(
+        id = id,
+        taskId = taskId,
+        index = chunkIndex,
+        startByte = startByte,
+        endByte = endByte,
+        downloadedBytes = downloadedBytes,
+        mirrorId = mirrorId,
+        status = safeChunkStatus(status)
+    )
+
+    private fun ChunkState.toEntity() = ChunkEntity(
+        taskId = taskId,
+        chunkIndex = index,
+        startByte = startByte,
+        endByte = endByte,
+        downloadedBytes = downloadedBytes,
+        mirrorId = mirrorId,
+        status = status.name
+    )
+}

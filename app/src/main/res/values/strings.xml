@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">MirrorPull</string>
+    <string name="notification_channel_downloads">Active Downloads</string>
+    <string name="notification_channel_downloads_desc">Progress, combined speed, and mirror status for active downloads</string>
+    <string name="notification_channel_completed">Completed Downloads</string>
+    <string name="notification_channel_completed_desc">Notifications when downloads finish or checksum verification completes</string>
+</resources>

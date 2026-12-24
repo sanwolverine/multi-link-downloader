@@ -1,0 +1,443 @@
+package com.mirrorpull.app.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.AddLink
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.FileOpen
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.mirrorpull.app.core.model.DownloadStatus
+import com.mirrorpull.app.core.model.DownloadTaskSnapshot
+import com.mirrorpull.app.core.model.HashAlgorithm
+import com.mirrorpull.app.core.model.MirrorSource
+import com.mirrorpull.app.core.model.MirrorStatus
+import com.mirrorpull.app.ui.components.ChunkGridMap
+import com.mirrorpull.app.ui.components.Formatters
+import com.mirrorpull.app.ui.components.StatusPill
+import com.mirrorpull.app.ui.components.VerificationChip
+import com.mirrorpull.app.ui.components.mirrorColor
+import kotlinx.coroutines.launch
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun DownloadDetailScreen(
+    task: DownloadTaskSnapshot,
+    onBack: () -> Unit,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
+    onDelete: () -> Unit,
+    onOpenFile: () -> Unit,
+    onExportMetalink: () -> Unit,
+    onAddMirror: suspend (url: String) -> String,
+    onRemoveMirror: (Long) -> Unit,
+    onRefreshMirrorInBrowser: (MirrorSource) -> Unit,
+    onVerifyChecksum: suspend (HashAlgorithm, String?) -> Unit,
+    onFetchSidecar: suspend (String) -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboardManager.current
+
+    var showAddMirrorDialog by remember { mutableStateOf(false) }
+    var mirrorResultText by remember { mutableStateOf<String?>(null) }
+    var expectedInput by remember(task.expectedChecksumHex) { mutableStateOf(task.expectedChecksumHex.orEmpty()) }
+    var sidecarUrl by remember { mutableStateOf("") }
+    var selectedAlgo by remember(task.expectedChecksumAlgo) {
+        mutableStateOf(task.expectedChecksumAlgo ?: HashAlgorithm.SHA256)
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
+                    }
+                },
+                title = {
+                    Text(
+                        task.fileName,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                },
+                actions = {
+                    IconButton(onClick = onExportMetalink) {
+                        Icon(Icons.Rounded.Share, contentDescription = "Export Metalink")
+                    }
+                    IconButton(onClick = {
+                        onDelete()
+                        onBack()
+                    }) {
+                        Icon(Icons.Rounded.Delete, contentDescription = "Delete task")
+                    }
+                }
+            )
+        }
+    ) { padding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            // Overview card
+            item(key = "overview") {
+                Card(
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column {
+                                Text(
+                                    "${(task.progress * 100).toInt()}% • ${Formatters.bytes(task.downloadedBytes)}" +
+                                        if (task.totalBytes > 0) " / ${Formatters.bytes(task.totalBytes)}" else "",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    "${Formatters.speed(task.speedBytesPerSec)} • ETA ${Formatters.eta(task.etaSeconds)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            VerificationChip(task.verificationStatus)
+                        }
+
+                        if (task.chunks.isNotEmpty()) {
+                            ChunkGridMap(chunks = task.chunks, mirrors = task.mirrors)
+                            Text(
+                                "${task.chunks.count { it.isComplete }} / ${task.chunks.size} chunks completed (color-coded by mirror)",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            if (task.status == DownloadStatus.DOWNLOADING || task.status == DownloadStatus.QUEUED) {
+                                Button(onClick = onPause, modifier = Modifier.weight(1f)) {
+                                    Icon(Icons.Rounded.Pause, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Pause")
+                                }
+                            } else if (task.status == DownloadStatus.COMPLETED) {
+                                Button(onClick = onOpenFile, modifier = Modifier.weight(1f)) {
+                                    Icon(Icons.Rounded.FileOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Open File")
+                                }
+                            } else {
+                                Button(onClick = onResume, modifier = Modifier.weight(1f)) {
+                                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Resume")
+                                }
+                            }
+
+                            OutlinedButton(
+                                onClick = { showAddMirrorDialog = true },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Rounded.AddLink, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Add Mirror")
+                            }
+                        }
+
+                        mirrorResultText?.let { msg ->
+                            Text(
+                                text = msg,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Mirror pool header
+            item(key = "mirrors-header") {
+                Text(
+                    "Mirror Pool (${task.mirrors.size})",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+
+            items(task.mirrors, key = { it.id }) { mirror ->
+                MirrorSourceCard(
+                    mirror = mirror,
+                    canRemove = task.mirrors.size > 1,
+                    onRefresh = { onRefreshMirrorInBrowser(mirror) },
+                    onRemove = { onRemoveMirror(mirror.id) }
+                )
+            }
+
+            // Checksum & Verification card
+            item(key = "checksum") {
+                Card(
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Icon(Icons.Rounded.VerifiedUser, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                            Text("Checksum & Integrity", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            HashAlgorithm.entries.forEach { algo ->
+                                FilterChip(
+                                    selected = selectedAlgo == algo,
+                                    onClick = { selectedAlgo = algo },
+                                    label = { Text(algo.displayName) }
+                                )
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = expectedInput,
+                            onValueChange = { expectedInput = it },
+                            label = { Text("Expected ${selectedAlgo.displayName} (optional)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        Button(
+                            onClick = {
+                                scope.launch {
+                                    onVerifyChecksum(selectedAlgo, expectedInput.trim().ifBlank { null })
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Verify / Compute ${selectedAlgo.displayName}")
+                        }
+
+                        OutlinedTextField(
+                            value = sidecarUrl,
+                            onValueChange = { sidecarUrl = it },
+                            label = { Text("Or fetch .sha256 / .md5 URL") },
+                            singleLine = true,
+                            trailingIcon = {
+                                TextButton(
+                                    onClick = {
+                                        if (sidecarUrl.isNotBlank()) {
+                                            scope.launch { onFetchSidecar(sidecarUrl) }
+                                        }
+                                    }
+                                ) { Text("Fetch") }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        if (!task.computedChecksumHex.isNullOrBlank()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        "Computed hash",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Text(
+                                        task.computedChecksumHex,
+                                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
+                                    )
+                                }
+                                IconButton(onClick = {
+                                    clipboard.setText(AnnotatedString(task.computedChecksumHex))
+                                }) {
+                                    Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy hash")
+                                }
+                            }
+                        }
+
+                        task.fingerprint?.let { fp ->
+                            Text(
+                                "Byte-probe fingerprint (${Formatters.bytes(fp.sampleSize.toLong())} start): ${fp.startHash.take(16)}…",
+                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+
+            item { Spacer(Modifier.height(24.dp)) }
+        }
+    }
+
+    if (showAddMirrorDialog) {
+        var newUrl by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showAddMirrorDialog = false },
+            title = { Text("Add Verified Mirror") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "MirrorPull will probe the URL, check byte size & MIME type, and verify its byte-probe fingerprint before joining the pool.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = newUrl,
+                        onValueChange = { newUrl = it },
+                        label = { Text("Mirror URL") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    if (newUrl.isNotBlank()) {
+                        showAddMirrorDialog = false
+                        scope.launch {
+                            mirrorResultText = onAddMirror(newUrl.trim())
+                        }
+                    }
+                }) { Text("Probe & Add") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAddMirrorDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun MirrorSourceCard(
+    mirror: MirrorSource,
+    canRemove: Boolean,
+    onRefresh: () -> Unit,
+    onRemove: () -> Unit
+) {
+    val dotColor = mirrorColor(mirror.colorIndex)
+    val statusColor = when (mirror.status) {
+        MirrorStatus.ACTIVE -> Color(0xFF10B981)
+        MirrorStatus.IDLE -> Color(0xFF0EA5E9)
+        MirrorStatus.EXPIRED -> Color(0xFFF59E0B)
+        MirrorStatus.QUARANTINED, MirrorStatus.FAILED -> Color(0xFFEF4444)
+        MirrorStatus.NO_RANGE -> Color(0xFF8B5CF6)
+        else -> Color(0xFF64748B)
+    }
+
+    Card(
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+    ) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(12.dp)
+                        .clip(CircleShape)
+                        .background(dotColor)
+                )
+                Spacer(Modifier.width(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(mirror.host, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        "${Formatters.bytes(mirror.bytesDownloaded)} • ${Formatters.speed(mirror.speedBytesPerSec)}" +
+                            if (!mirror.acceptsRanges) " • No Range" else "",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                StatusPill(mirror.status.name, statusColor)
+            }
+            Text(
+                mirror.url,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (!mirror.lastError.isNullOrBlank()) {
+                Text(mirror.lastError, style = MaterialTheme.typography.bodySmall, color = Color(0xFFEF4444))
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (mirror.status == MirrorStatus.EXPIRED || mirror.status == MirrorStatus.FAILED) {
+                    OutlinedButton(onClick = onRefresh) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Refresh in Browser")
+                    }
+                }
+                if (canRemove) {
+                    TextButton(onClick = onRemove) {
+                        Text("Remove", color = Color(0xFFEF4444))
+                    }
+                }
+            }
+        }
+    }
+}
