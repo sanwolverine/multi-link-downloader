@@ -39,6 +39,18 @@ class ChecksumVerifierTest {
     }
 
     @Test
+    fun `verifyStream validates exported InputStream content`() = runTest {
+        val payload = "Streamed content from public Downloads/MirrorPull".toByteArray()
+        val expectedSha = ChecksumVerifier.hashBytes(payload, HashAlgorithm.SHA256)
+        val ok = ChecksumVerifier.verifyStream(payload.inputStream(), payload.size.toLong(), HashAlgorithm.SHA256, expectedSha)
+        assertEquals(VerificationStatus.VERIFIED, ok.status)
+        assertEquals(expectedSha, ok.computedHex)
+
+        val bad = ChecksumVerifier.verifyStream(payload.inputStream(), payload.size.toLong(), HashAlgorithm.SHA256, "f".repeat(64))
+        assertEquals(VerificationStatus.MISMATCH, bad.status)
+    }
+
+    @Test
     fun `parseSidecarContent handles GNU and BSD formats`() {
         val gnuHash = "a".repeat(64)
         val gnu = """

@@ -162,6 +162,19 @@ fun DownloadDetailScreen(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
+                                if (task.status == DownloadStatus.COMPLETED) {
+                                    Text(
+                                        if (task.publicUri != null) {
+                                            "Saved to Downloads/MirrorPull/${task.category.folderName}"
+                                        } else {
+                                            task.savePath
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
                             VerificationChip(task.verificationStatus)
                         }

@@ -204,6 +204,7 @@ data class DownloadTaskSnapshot(
     val fileName: String,
     val normalizedFileName: String,
     val savePath: String,
+    val publicUri: String? = null,
     val category: FileCategory,
     val mimeType: String?,
     val totalBytes: Long,

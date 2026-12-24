@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [
@@ -13,7 +15,7 @@ import androidx.room.RoomDatabase
         BrowserBookmarkEntity::class,
         BrowserHistoryEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class MirrorPullDatabase : RoomDatabase() {
@@ -26,6 +28,12 @@ abstract class MirrorPullDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: MirrorPullDatabase? = null
 
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE downloads ADD COLUMN publicUri TEXT DEFAULT NULL")
+            }
+        }
+
         fun getInstance(context: Context): MirrorPullDatabase =
             INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -33,7 +41,7 @@ abstract class MirrorPullDatabase : RoomDatabase() {
                     MirrorPullDatabase::class.java,
                     "mirrorpull.db"
                 )
-                    .fallbackToDestructiveMigration()
+                    .addMigrations(MIGRATION_1_2)
                     .build()
                     .also { INSTANCE = it }
             }

@@ -38,6 +38,9 @@ interface DownloadDao {
 
     @Query("UPDATE downloads SET status = :status, downloadedBytes = :downloadedBytes, completedAt = :completedAt, errorMessage = NULL WHERE id = :id")
     suspend fun markCompleted(id: Long, status: String, downloadedBytes: Long, completedAt: Long)
+
+    @Query("UPDATE downloads SET publicUri = :publicUri WHERE id = :id")
+    suspend fun updatePublicUri(id: Long, publicUri: String?)
 }
 
 @Dao

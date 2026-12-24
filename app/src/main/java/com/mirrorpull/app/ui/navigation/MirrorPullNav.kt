@@ -1,5 +1,7 @@
 package com.mirrorpull.app.ui.navigation
 
+import android.app.Activity
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -7,6 +9,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -16,6 +20,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -27,7 +32,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.zIndex
+import com.mirrorpull.app.core.service.BatteryOptimizationHelper
 import com.mirrorpull.app.core.service.DownloadCoordinator
 import com.mirrorpull.app.core.service.PendingMirrorPrompt
 import com.mirrorpull.app.ui.screens.AddDownloadDialog
@@ -46,6 +53,8 @@ private enum class RootTab(val label: String, val icon: ImageVector) {
 
 @Composable
 fun MirrorPullRoot(coordinator: DownloadCoordinator) {
+    val context = LocalContext.current
+    val activity = context as? Activity
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -57,8 +66,23 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
     val history by coordinator.browserDao.observeHistory().collectAsState(initial = emptyList())
 
     var currentTab by remember { mutableStateOf(RootTab.DOWNLOADS) }
+    var previousTab by remember { mutableStateOf(RootTab.DOWNLOADS) }
     var selectedTaskId by remember { mutableStateOf<Long?>(null) }
     var showAddDialog by remember { mutableStateOf(false) }
+
+    var showBatteryPrompt by remember {
+        mutableStateOf(
+            !BatteryOptimizationHelper.isIgnoringBatteryOptimizations(context) &&
+                !BatteryOptimizationHelper.isPromptDismissed(context)
+        )
+    }
+
+    fun navigateToTab(target: RootTab) {
+        if (target != currentTab) {
+            previousTab = currentTab
+            currentTab = target
+        }
+    }
 
     LaunchedEffect(coordinator) {
         coordinator.messages.collect { msg ->
@@ -70,11 +94,33 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
     LaunchedEffect(refreshRequest) {
         if (refreshRequest != null) {
             selectedTaskId = null
-            currentTab = RootTab.BROWSER
+            navigateToTab(RootTab.BROWSER)
         }
     }
 
     val selectedTask = selectedTaskId?.let { id -> tasks.firstOrNull { it.id == id } }
+
+    // Global back handling:
+    // 1. In Download Detail -> back to Downloads list
+    // 2. In Browser -> inner BrowserScreen BackHandler goes back in WebView history first;
+    //    if at root of WebView history, switch back to previous tab (or Downloads)
+    // 3. In Settings -> back to Downloads
+    // 4. On Downloads root -> move task to background instead of closing/killing active downloads
+    BackHandler(enabled = true) {
+        when {
+            selectedTask != null -> selectedTaskId = null
+            currentTab == RootTab.BROWSER -> {
+                val target = if (previousTab != RootTab.BROWSER) previousTab else RootTab.DOWNLOADS
+                previousTab = RootTab.DOWNLOADS
+                currentTab = target
+            }
+            currentTab == RootTab.SETTINGS -> {
+                previousTab = RootTab.DOWNLOADS
+                currentTab = RootTab.DOWNLOADS
+            }
+            else -> activity?.moveTaskToBack(true)
+        }
+    }
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -84,7 +130,7 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
                     RootTab.entries.forEach { tab ->
                         NavigationBarItem(
                             selected = currentTab == tab,
-                            onClick = { currentTab = tab },
+                            onClick = { navigateToTab(tab) },
                             icon = { Icon(tab.icon, contentDescription = tab.label) },
                             label = { Text(tab.label) }
                         )
@@ -112,12 +158,12 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
                     onCancelRefresh = { coordinator.cancelMirrorRefresh() },
                     onRefreshCaptured = { url, headers ->
                         coordinator.completeMirrorRefresh(url, headers)
-                        currentTab = RootTab.DOWNLOADS
+                        navigateToTab(RootTab.DOWNLOADS)
                     },
                     onGrabLink = { url, headers, name ->
                         scope.launch {
                             coordinator.submitUrlWithMirrorCheck(url, headers, preferredFileName = name)
-                            currentTab = RootTab.DOWNLOADS
+                            navigateToTab(RootTab.DOWNLOADS)
                         }
                     },
                     onAddBookmark = { title, url ->
@@ -168,7 +214,7 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
                             RootTab.DOWNLOADS -> DownloadsScreen(
                                 tasks = tasks,
                                 onOpenAddDialog = { showAddDialog = true },
-                                onOpenBrowser = { currentTab = RootTab.BROWSER },
+                                onOpenBrowser = { navigateToTab(RootTab.BROWSER) },
                                 onOpenDetail = { selectedTaskId = it },
                                 onPause = { coordinator.pauseTask(it) },
                                 onResume = { coordinator.startOrResumeTask(it) },
@@ -187,6 +233,37 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
                 }
             }
         }
+    }
+
+    if (showBatteryPrompt) {
+        AlertDialog(
+            onDismissRequest = {
+                BatteryOptimizationHelper.setPromptDismissed(context, true)
+                showBatteryPrompt = false
+            },
+            title = { Text("Keep Downloads Running in Background") },
+            text = {
+                Text(
+                    "Android battery optimization can pause or kill multi-mirror downloads when MirrorPull runs in the background or the screen turns off.\n\nAllow unrestricted background usage for reliable downloads?"
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    showBatteryPrompt = false
+                    BatteryOptimizationHelper.requestIgnoreBatteryOptimizations(context)
+                }) {
+                    Text("Allow Unrestricted")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    BatteryOptimizationHelper.setPromptDismissed(context, true)
+                    showBatteryPrompt = false
+                }) {
+                    Text("Not Now")
+                }
+            }
+        )
     }
 
     if (showAddDialog) {

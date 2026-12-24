@@ -1,14 +1,18 @@
 package com.mirrorpull.app.core.service
 
 import android.app.NotificationManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.Uri
 import android.os.BatteryManager
+import android.os.Build
 import android.os.Environment
 import android.os.StatFs
+import android.provider.MediaStore
 import android.webkit.MimeTypeMap
 import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
@@ -141,6 +145,7 @@ class DownloadCoordinator(
                 fileName = entity.fileName,
                 normalizedFileName = entity.normalizedFileName,
                 savePath = entity.savePath,
+                publicUri = entity.publicUri,
                 category = safeCategory(entity.category),
                 mimeType = entity.mimeType,
                 totalBytes = entity.totalBytes,
@@ -511,8 +516,18 @@ class DownloadCoordinator(
                 downloadDao.markCompleted(taskId, DownloadStatus.COMPLETED.name, finalEvent.downloadedBytes, System.currentTimeMillis())
                 finalEvent.verification?.let { ver ->
                     downloadDao.updateVerification(taskId, ver.status.name, ver.computedHex)
+                }
+
+                // Export completed file into public Downloads/MirrorPull on Android 10+ so it survives app uninstall
+                val exportedUri = exportToPublicDownloadsIfNeeded(task)
+                if (exportedUri != null) {
+                    downloadDao.updatePublicUri(taskId, exportedUri.toString())
+                    updateTask(taskId) { it.copy(publicUri = exportedUri.toString()) }
+                }
+
+                finalEvent.verification?.let { ver ->
                     if (settingsRepository.settings.value.saveChecksumReceipt && ver.computedHex != null) {
-                        saveChecksumReceipt(task.savePath, ver)
+                        saveChecksumReceipt(task, ver)
                     }
                 }
                 if (settingsRepository.settings.value.notifyOnComplete) {
@@ -585,6 +600,9 @@ class DownloadCoordinator(
         scope.launch {
             downloadDao.deleteById(taskId)
             if (deleteFile && task != null) {
+                task.publicUri?.let { raw ->
+                    runCatching { context.contentResolver.delete(Uri.parse(raw), null, null) }
+                }
                 runCatching { File(task.savePath).delete() }
             }
         }
@@ -640,7 +658,9 @@ class DownloadCoordinator(
     suspend fun verifyTaskNow(taskId: Long, algo: HashAlgorithm, expectedHex: String?) {
         val task = _tasks.value.firstOrNull { it.id == taskId } ?: return
         val file = File(task.savePath)
-        if (!file.exists()) {
+        val hasLocal = file.exists()
+        val pubUri = task.publicUri?.let { runCatching { Uri.parse(it) }.getOrNull() }
+        if (!hasLocal && pubUri == null) {
             _messages.tryEmit("File not found on disk")
             return
         }
@@ -653,7 +673,16 @@ class DownloadCoordinator(
                 verificationStatus = VerificationStatus.VERIFYING
             )
         }
-        val result = ChecksumVerifier.verifyFile(file, algo, cleanExpected)
+        val result = if (hasLocal) {
+            ChecksumVerifier.verifyFile(file, algo, cleanExpected)
+        } else {
+            val stream = runCatching { context.contentResolver.openInputStream(pubUri!!) }.getOrNull()
+            if (stream == null) {
+                VerificationResult(VerificationStatus.ERROR, algo, expectedHex = cleanExpected, message = "Unable to open exported file")
+            } else {
+                ChecksumVerifier.verifyStream(stream, task.totalBytes, algo, cleanExpected)
+            }
+        }
         downloadDao.updateVerification(taskId, result.status.name, result.computedHex)
         updateTask(taskId) {
             it.copy(
@@ -725,13 +754,17 @@ class DownloadCoordinator(
     fun openCompletedFile(task: DownloadTaskSnapshot) {
         runCatching {
             val file = File(task.savePath)
-            if (!file.exists()) {
-                _messages.tryEmit("File no longer exists on disk")
-                return
+            val pubUri = task.publicUri?.let { runCatching { Uri.parse(it) }.getOrNull() }
+            val uri = when {
+                pubUri != null -> pubUri
+                file.exists() -> FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                else -> {
+                    _messages.tryEmit("File no longer exists on disk")
+                    return
+                }
             }
-            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
             val mime = task.mimeType ?: MimeTypeMap.getSingleton()
-                .getMimeTypeFromExtension(file.extension.lowercase()) ?: "*/*"
+                .getMimeTypeFromExtension(task.fileName.substringAfterLast('.', "").lowercase()) ?: "*/*"
             val intent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, mime)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -760,8 +793,16 @@ class DownloadCoordinator(
     }
 
     private fun resolveOutputFile(fileName: String, category: FileCategory, settings: AppSettings): File {
-        val base = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
-            ?: File(context.filesDir, "downloads")
+        val base = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            @Suppress("DEPRECATION")
+            File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "MirrorPull")
+        } else {
+            // Android 10+ downloads in app-private staging dir for fast concurrent FileChannel writes,
+            // then exports atomically into public Downloads/MirrorPull via MediaStore upon completion.
+            val ext = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                ?: File(context.filesDir, "downloads")
+            File(ext, "MirrorPull")
+        }
         val dir = if (settings.autoCategorize) File(base, category.folderName) else base
         dir.mkdirs()
         var target = File(dir, fileName)
@@ -778,6 +819,63 @@ class DownloadCoordinator(
         return target
     }
 
+    private suspend fun exportToPublicDownloadsIfNeeded(task: DownloadTaskSnapshot): Uri? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        val source = File(task.savePath)
+        if (!source.exists()) return null
+
+        return withContext(Dispatchers.IO) {
+            val settings = settingsRepository.settings.value
+            val relativePath = if (settings.autoCategorize) {
+                "${Environment.DIRECTORY_DOWNLOADS}/MirrorPull/${task.category.folderName}/"
+            } else {
+                "${Environment.DIRECTORY_DOWNLOADS}/MirrorPull/"
+            }
+            val mime = task.mimeType ?: MimeTypeMap.getSingleton()
+                .getMimeTypeFromExtension(source.extension.lowercase()) ?: "application/octet-stream"
+
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, source.name)
+                put(MediaStore.Downloads.MIME_TYPE, mime)
+                put(MediaStore.Downloads.RELATIVE_PATH, relativePath)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+
+            val resolver = context.contentResolver
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return@withContext null
+            try {
+                var copiedBytes = 0L
+                val outStream = resolver.openOutputStream(uri) ?: error("Unable to open MediaStore output stream")
+                outStream.use { out ->
+                    source.inputStream().use { input ->
+                        val buffer = ByteArray(128 * 1024)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            out.write(buffer, 0, read)
+                            copiedBytes += read
+                        }
+                    }
+                }
+                if (copiedBytes != source.length()) {
+                    error("Incomplete export: $copiedBytes / ${source.length()} bytes")
+                }
+                val doneValues = ContentValues().apply {
+                    put(MediaStore.Downloads.IS_PENDING, 0)
+                }
+                resolver.update(uri, doneValues, null, null)
+                // Remove app-private staging copy after verified public export to avoid doubling disk usage
+                runCatching { source.delete() }
+                _messages.tryEmit("Saved to $relativePath${source.name}")
+                uri
+            } catch (e: Exception) {
+                runCatching { resolver.delete(uri, null, null) }
+                _messages.tryEmit("Export to Downloads failed: ${e.message}")
+                null
+            }
+        }
+    }
+
     private fun hasEnoughStorage(dir: File, expectedBytes: Long, minBufferMb: Int): Boolean {
         return runCatching {
             val stat = StatFs(dir.absolutePath)
@@ -787,12 +885,36 @@ class DownloadCoordinator(
         }.getOrDefault(true)
     }
 
-    private fun saveChecksumReceipt(filePath: String, result: VerificationResult) {
+    private fun saveChecksumReceipt(task: DownloadTaskSnapshot, result: VerificationResult) {
         val hex = result.computedHex ?: return
-        val file = File(filePath)
         val ext = result.algorithm.name.lowercase()
-        runCatching {
-            File("${file.absolutePath}.$ext").writeText("$hex  ${file.name}\n")
+        val receiptName = "${task.fileName}.$ext"
+        val content = "$hex  ${task.fileName}\n"
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                val settings = settingsRepository.settings.value
+                val relativePath = if (settings.autoCategorize) {
+                    "${Environment.DIRECTORY_DOWNLOADS}/MirrorPull/${task.category.folderName}/"
+                } else {
+                    "${Environment.DIRECTORY_DOWNLOADS}/MirrorPull/"
+                }
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, receiptName)
+                    put(MediaStore.Downloads.MIME_TYPE, "text/plain")
+                    put(MediaStore.Downloads.RELATIVE_PATH, relativePath)
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val resolver = context.contentResolver
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return@runCatching
+                resolver.openOutputStream(uri)?.use { it.write(content.toByteArray()) }
+                resolver.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
+            }
+        } else {
+            val file = File(task.savePath)
+            runCatching {
+                File("${file.absolutePath}.$ext").writeText(content)
+            }
         }
     }
 

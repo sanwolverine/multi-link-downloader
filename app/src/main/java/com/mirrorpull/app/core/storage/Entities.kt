@@ -17,6 +17,7 @@ data class DownloadEntity(
     val fileName: String,
     val normalizedFileName: String,
     val savePath: String,
+    val publicUri: String? = null,
     val category: String = FileCategory.OTHER.name,
     val mimeType: String? = null,
     val totalBytes: Long = -1L,

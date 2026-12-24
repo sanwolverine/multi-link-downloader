@@ -9,6 +9,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
+import java.io.InputStream
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.zip.CRC32
@@ -29,42 +30,75 @@ object ChecksumVerifier {
         }
     }
 
+    suspend fun computeStreamHash(
+        input: InputStream,
+        totalBytes: Long,
+        algorithm: HashAlgorithm,
+        onProgress: ((Float) -> Unit)? = null
+    ): String = withContext(Dispatchers.IO) {
+        val total = totalBytes.coerceAtLeast(1L)
+        var processed = 0L
+        val buffer = ByteArray(BUFFER_SIZE)
+
+        if (algorithm == HashAlgorithm.CRC32) {
+            val crc = CRC32()
+            input.use { stream ->
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val read = stream.read(buffer)
+                    if (read <= 0) break
+                    crc.update(buffer, 0, read)
+                    processed += read
+                    if (totalBytes > 0L) {
+                        onProgress?.invoke((processed.toFloat() / total).coerceIn(0f, 1f))
+                    }
+                }
+            }
+            "%08x".format(Locale.ROOT, crc.value)
+        } else {
+            val digest = MessageDigest.getInstance(algorithm.jcaName!!)
+            input.use { stream ->
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val read = stream.read(buffer)
+                    if (read <= 0) break
+                    digest.update(buffer, 0, read)
+                    processed += read
+                    if (totalBytes > 0L) {
+                        onProgress?.invoke((processed.toFloat() / total).coerceIn(0f, 1f))
+                    }
+                }
+            }
+            digest.digest().toHex()
+        }
+    }
+
     suspend fun computeFileHash(
         file: File,
         algorithm: HashAlgorithm,
         onProgress: ((Float) -> Unit)? = null
     ): String = withContext(Dispatchers.IO) {
         require(file.exists() && file.isFile) { "File does not exist: ${file.absolutePath}" }
-        val total = file.length().coerceAtLeast(1L)
-        var processed = 0L
-        val buffer = ByteArray(BUFFER_SIZE)
+        computeStreamHash(FileInputStream(file), file.length(), algorithm, onProgress)
+    }
 
-        if (algorithm == HashAlgorithm.CRC32) {
-            val crc = CRC32()
-            FileInputStream(file).use { input ->
-                while (true) {
-                    currentCoroutineContext().ensureActive()
-                    val read = input.read(buffer)
-                    if (read <= 0) break
-                    crc.update(buffer, 0, read)
-                    processed += read
-                    onProgress?.invoke((processed.toFloat() / total).coerceIn(0f, 1f))
-                }
-            }
-            "%08x".format(Locale.ROOT, crc.value)
-        } else {
-            val digest = MessageDigest.getInstance(algorithm.jcaName!!)
-            FileInputStream(file).use { input ->
-                while (true) {
-                    currentCoroutineContext().ensureActive()
-                    val read = input.read(buffer)
-                    if (read <= 0) break
-                    digest.update(buffer, 0, read)
-                    processed += read
-                    onProgress?.invoke((processed.toFloat() / total).coerceIn(0f, 1f))
-                }
-            }
-            digest.digest().toHex()
+    suspend fun verifyStream(
+        input: InputStream,
+        totalBytes: Long,
+        algorithm: HashAlgorithm,
+        expectedHex: String?,
+        onProgress: ((Float) -> Unit)? = null
+    ): VerificationResult {
+        return try {
+            val computed = computeStreamHash(input, totalBytes, algorithm, onProgress)
+            buildVerificationResult(algorithm, computed, expectedHex)
+        } catch (e: Exception) {
+            VerificationResult(
+                status = VerificationStatus.ERROR,
+                algorithm = algorithm,
+                expectedHex = normalizeHex(expectedHex),
+                message = e.message ?: "Checksum error"
+            )
         }
     }
 
@@ -76,36 +110,44 @@ object ChecksumVerifier {
     ): VerificationResult {
         return try {
             val computed = computeFileHash(file, algorithm, onProgress)
-            val normalizedExpected = normalizeHex(expectedHex)
-            when {
-                normalizedExpected.isNullOrBlank() -> VerificationResult(
-                    status = VerificationStatus.VERIFIED,
-                    algorithm = algorithm,
-                    computedHex = computed,
-                    expectedHex = null,
-                    message = "Computed ${algorithm.displayName} checksum"
-                )
-                computed.equals(normalizedExpected, ignoreCase = true) -> VerificationResult(
-                    status = VerificationStatus.VERIFIED,
-                    algorithm = algorithm,
-                    computedHex = computed,
-                    expectedHex = normalizedExpected,
-                    message = "${algorithm.displayName} checksum matches"
-                )
-                else -> VerificationResult(
-                    status = VerificationStatus.MISMATCH,
-                    algorithm = algorithm,
-                    computedHex = computed,
-                    expectedHex = normalizedExpected,
-                    message = "${algorithm.displayName} mismatch!"
-                )
-            }
+            buildVerificationResult(algorithm, computed, expectedHex)
         } catch (e: Exception) {
             VerificationResult(
                 status = VerificationStatus.ERROR,
                 algorithm = algorithm,
                 expectedHex = normalizeHex(expectedHex),
                 message = e.message ?: "Checksum error"
+            )
+        }
+    }
+
+    private fun buildVerificationResult(
+        algorithm: HashAlgorithm,
+        computed: String,
+        expectedHex: String?
+    ): VerificationResult {
+        val normalizedExpected = normalizeHex(expectedHex)
+        return when {
+            normalizedExpected.isNullOrBlank() -> VerificationResult(
+                status = VerificationStatus.VERIFIED,
+                algorithm = algorithm,
+                computedHex = computed,
+                expectedHex = null,
+                message = "Computed ${algorithm.displayName} checksum"
+            )
+            computed.equals(normalizedExpected, ignoreCase = true) -> VerificationResult(
+                status = VerificationStatus.VERIFIED,
+                algorithm = algorithm,
+                computedHex = computed,
+                expectedHex = normalizedExpected,
+                message = "${algorithm.displayName} checksum matches"
+            )
+            else -> VerificationResult(
+                status = VerificationStatus.MISMATCH,
+                algorithm = algorithm,
+                computedHex = computed,
+                expectedHex = normalizedExpected,
+                message = "${algorithm.displayName} mismatch!"
             )
         }
     }

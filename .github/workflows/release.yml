@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to attach APK to (e.g. v1.0.0-beta.1)"
+        description: "Existing release tag to attach APK to (e.g. v1.0.0-beta.3)"
         required: true
         type: string
 
@@ -18,7 +18,7 @@ jobs:
   build-and-attach:
     runs-on: ubuntu-latest
     steps:
-      - name: Determine release tag
+      - name: Determine release tag & version
         id: meta
         env:
           INPUT_TAG: ${{ inputs.tag }}
@@ -28,7 +28,12 @@ jobs:
           else
             TAG="${GITHUB_REF_NAME}"
           fi
+          VERSION_NAME="${TAG#v}"
+          VERSION_CODE=$(( GITHUB_RUN_NUMBER + 10 ))
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "Building ${TAG} (versionName=${VERSION_NAME}, versionCode=${VERSION_CODE})"
 
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -42,11 +47,34 @@ jobs:
           java-version: "17"
           cache: gradle
 
+      - name: Decode persistent signing keystore
+        id: keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            KS_PATH="${RUNNER_TEMP}/mirrorpull-signing.jks"
+            printf '%s' "$KEYSTORE_B64" | base64 -d > "$KS_PATH"
+            echo "path=${KS_PATH}" >> "$GITHUB_OUTPUT"
+            echo "Persistent signing keystore loaded."
+          else
+            echo "path=" >> "$GITHUB_OUTPUT"
+            echo "WARNING: ANDROID_KEYSTORE_BASE64 not configured; using ephemeral debug key."
+          fi
+
       - name: Make gradlew executable
         run: chmod +x gradlew
 
-      - name: Run unit tests & build debug APK
-        run: ./gradlew testDebugUnitTest assembleDebug --no-daemon
+      - name: Run unit tests & build signed APK
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ steps.keystore.outputs.path }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          ./gradlew testDebugUnitTest assembleDebug --no-daemon \
+            -PappVersionCode="${{ steps.meta.outputs.version_code }}" \
+            -PappVersionName="${{ steps.meta.outputs.version_name }}"
 
       - name: Package APK & SHA-256 checksum
         env:
@@ -76,3 +104,7 @@ jobs:
             "release-assets/${APK_NAME}" \
             "release-assets/${APK_NAME}.sha256" \
             --clobber
+
+      - name: Remove decoded keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/mirrorpull-signing.jks"

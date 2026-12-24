@@ -268,7 +268,45 @@ fun SettingsScreen(
             }
 
             item(key = "alerts") {
+                val ctx = androidx.compose.ui.platform.LocalContext.current
+                val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+                var ignoringBatteryOpt by remember {
+                    mutableStateOf(com.mirrorpull.app.core.service.BatteryOptimizationHelper.isIgnoringBatteryOptimizations(ctx))
+                }
+                androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
+                    val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+                        if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                            ignoringBatteryOpt = com.mirrorpull.app.core.service.BatteryOptimizationHelper.isIgnoringBatteryOptimizations(ctx)
+                        }
+                    }
+                    lifecycleOwner.lifecycle.addObserver(observer)
+                    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+                }
+
                 SettingsSection("Battery & Notifications") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Battery optimization", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                if (ignoringBatteryOpt) "Unrestricted (recommended for background downloads)"
+                                else "Optimized — Android may pause downloads in background",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (ignoringBatteryOpt) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error
+                            )
+                        }
+                        if (!ignoringBatteryOpt) {
+                            androidx.compose.material3.OutlinedButton(
+                                onClick = {
+                                    com.mirrorpull.app.core.service.BatteryOptimizationHelper.requestIgnoreBatteryOptimizations(ctx)
+                                }
+                            ) {
+                                Text("Disable")
+                            }
+                        }
+                    }
                     SwitchRow(
                         title = "Download only while charging",
                         checked = settings.chargingOnly,

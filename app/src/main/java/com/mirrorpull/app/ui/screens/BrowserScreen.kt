@@ -106,6 +106,7 @@ private class BrowserTab(
     var title by mutableStateOf(initialTitle)
     var progress by mutableIntStateOf(0)
     var isLoading by mutableStateOf(false)
+    var canGoBack by mutableStateOf(false)
     var desktopMode by mutableStateOf(false)
     @Volatile var cachedUrl: String = initialUrl
     @Volatile var cachedUserAgent: String = ""
@@ -225,6 +226,9 @@ fun BrowserScreen(
             onProgressChanged = { progress ->
                 tab.progress = progress
             },
+            onHistoryChanged = { canBack ->
+                tab.canGoBack = canBack
+            },
             onDownloadDetected = { url, ua, cd, mime, len ->
                 handleDetectedDownload(tab, url, ua, cd, mime, len)
             },
@@ -262,6 +266,7 @@ fun BrowserScreen(
     fun switchTab(tab: BrowserTab) {
         activeTabId = tab.id
         addressInput = tab.url
+        tab.canGoBack = webViews[tab.id]?.canGoBack() == true
     }
 
     // Keep address bar in sync when switching tabs
@@ -277,8 +282,13 @@ fun BrowserScreen(
     }
 
     // Hardware/gesture back navigates inside the active WebView when the browser tab is visible
-    BackHandler(enabled = isVisible && webViews[activeTab.id]?.canGoBack() == true) {
-        webViews[activeTab.id]?.goBack()
+    BackHandler(enabled = isVisible && activeTab.canGoBack) {
+        val wv = webViews[activeTab.id]
+        if (wv?.canGoBack() == true) {
+            wv.goBack()
+        } else {
+            activeTab.canGoBack = false
+        }
     }
 
     // Clean up all WebViews only when the root composable is permanently disposed (app exit)
@@ -757,6 +767,7 @@ private fun createBrowserWebView(
     onPageStarted: (String) -> Unit,
     onPageFinished: (String, String) -> Unit,
     onProgressChanged: (Int) -> Unit,
+    onHistoryChanged: (Boolean) -> Unit,
     onDownloadDetected: (url: String, ua: String?, cd: String?, mime: String?, len: Long) -> Unit,
     onMediaSniffed: (url: String, pageUrl: String, ua: String?) -> Unit
 ): WebView {
@@ -790,10 +801,17 @@ private fun createBrowserWebView(
         webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 if (url != null) onPageStarted(url)
+                onHistoryChanged(view?.canGoBack() == true)
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 if (url != null) onPageFinished(url, view?.title.orEmpty())
+                onHistoryChanged(view?.canGoBack() == true)
+            }
+
+            override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                super.doUpdateVisitedHistory(view, url, isReload)
+                onHistoryChanged(view?.canGoBack() == true)
             }
 
             override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
