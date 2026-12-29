@@ -26,6 +26,9 @@ class DownloadForegroundService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var observerJob: Job? = null
 
+    private var lastNotifyMs: Long = 0L
+    private var lastNotifyCount: Int = -1
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -42,7 +45,14 @@ class DownloadForegroundService : Service() {
             }
         }
 
-        val initialNotification = buildNotification(activeCount = 1, mirrorCount = 1, speedBps = 0L, progress = -1)
+        val initialNotification = buildNotification(
+            activeCount = 1,
+            singleTitle = null,
+            mirrorCount = 1,
+            speedBps = 0L,
+            etaSec = null,
+            progress = -1
+        )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 NOTIFICATION_ID,
@@ -65,14 +75,29 @@ class DownloadForegroundService : Service() {
                         stopSelf()
                         return@collect
                     }
+                    val now = System.currentTimeMillis()
+                    if (active.size == lastNotifyCount && now - lastNotifyMs < 900L) {
+                        return@collect
+                    }
+                    lastNotifyMs = now
+                    lastNotifyCount = active.size
+
                     val totalSpeed = active.sumOf { it.speedBytesPerSec }
                     val mirrorCount = active.sumOf { it.activeMirrorCount.coerceAtLeast(1) }
                     val totalBytes = active.sumOf { it.totalBytes.coerceAtLeast(0L) }
                     val doneBytes = active.sumOf { it.downloadedBytes }
                     val progress = if (totalBytes > 0L) ((doneBytes * 100L) / totalBytes).toInt().coerceIn(0, 100) else -1
+                    val single = active.singleOrNull()
                     nm.notify(
                         NOTIFICATION_ID,
-                        buildNotification(active.size, mirrorCount, totalSpeed, progress)
+                        buildNotification(
+                            activeCount = active.size,
+                            singleTitle = single?.fileName,
+                            mirrorCount = mirrorCount,
+                            speedBps = totalSpeed,
+                            etaSec = single?.etaSeconds,
+                            progress = progress
+                        )
                     )
                 }
             }
@@ -81,38 +106,77 @@ class DownloadForegroundService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun buildNotification(activeCount: Int, mirrorCount: Int, speedBps: Long, progress: Int) =
-        NotificationCompat.Builder(this, MirrorPullApp.CHANNEL_ACTIVE)
-            .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setContentTitle(
-                if (activeCount == 1) "Downloading 1 file ($mirrorCount mirrors)"
-                else "Downloading $activeCount files ($mirrorCount mirrors)"
-            )
-            .setContentText(
-                if (speedBps > 0L) "${Formatters.speed(speedBps)}" else "Connecting to mirrors..."
-            )
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setProgress(100, progress.coerceAtLeast(0), progress < 0)
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        // Android 15+ enforces a 6-hour rolling timeout on dataSync foreground services.
+        // Pause gracefully and stop immediately so the system does not kill the process.
+        val coordinator = (application as MirrorPullApp).coordinator
+        coordinator.pauseAll()
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val notice = NotificationCompat.Builder(this, MirrorPullApp.CHANNEL_COMPLETED)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle("Downloads paused (Android 6h background limit)")
+            .setContentText("Tap to open MirrorPull and resume.")
+            .setAutoCancel(true)
             .setContentIntent(
                 PendingIntent.getActivity(
                     this,
-                    0,
+                    2,
                     Intent(this, MainActivity::class.java),
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 )
             )
-            .addAction(
-                android.R.drawable.ic_media_pause,
-                "Pause All",
-                PendingIntent.getService(
-                    this,
-                    1,
-                    Intent(this, DownloadForegroundService::class.java).setAction(ACTION_PAUSE_ALL),
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                )
-            )
             .build()
+        nm.notify(NOTIFICATION_TIMEOUT_ID, notice)
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    private fun buildNotification(
+        activeCount: Int,
+        singleTitle: String?,
+        mirrorCount: Int,
+        speedBps: Long,
+        etaSec: Long?,
+        progress: Int
+    ) = NotificationCompat.Builder(this, MirrorPullApp.CHANNEL_ACTIVE)
+        .setSmallIcon(android.R.drawable.stat_sys_download)
+        .setContentTitle(
+            when {
+                activeCount == 1 && !singleTitle.isNullOrBlank() -> singleTitle
+                activeCount == 1 -> "Downloading 1 file ($mirrorCount mirrors)"
+                else -> "Downloading $activeCount files ($mirrorCount mirrors)"
+            }
+        )
+        .setContentText(
+            buildString {
+                if (speedBps > 0L) append(Formatters.speed(speedBps)) else append("Connecting to mirrors…")
+                if (progress in 0..100) append(" • $progress%")
+                if (etaSec != null && etaSec >= 0L) append(" • ETA ${Formatters.eta(etaSec)}")
+                if (mirrorCount > 1) append(" • $mirrorCount mirrors")
+            }
+        )
+        .setOngoing(true)
+        .setOnlyAlertOnce(true)
+        .setProgress(100, progress.coerceAtLeast(0), progress < 0)
+        .setContentIntent(
+            PendingIntent.getActivity(
+                this,
+                0,
+                Intent(this, MainActivity::class.java),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        )
+        .addAction(
+            android.R.drawable.ic_media_pause,
+            "Pause All",
+            PendingIntent.getService(
+                this,
+                1,
+                Intent(this, DownloadForegroundService::class.java).setAction(ACTION_PAUSE_ALL),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        )
+        .build()
 
     override fun onDestroy() {
         observerJob?.cancel()
@@ -122,6 +186,7 @@ class DownloadForegroundService : Service() {
 
     companion object {
         const val NOTIFICATION_ID = 4101
+        const val NOTIFICATION_TIMEOUT_ID = 4102
         const val ACTION_START = "com.mirrorpull.app.action.START"
         const val ACTION_PAUSE_ALL = "com.mirrorpull.app.action.PAUSE_ALL"
         const val ACTION_RESUME_ALL = "com.mirrorpull.app.action.RESUME_ALL"

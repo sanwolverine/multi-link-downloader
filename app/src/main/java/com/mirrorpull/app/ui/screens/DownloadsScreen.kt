@@ -22,16 +22,20 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.AudioFile
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
+import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.VideoFile
+import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -76,10 +80,21 @@ private enum class TaskFilter(val label: String) {
     FAILED("Failed")
 }
 
+private enum class TaskSort(val label: String) {
+    NEWEST("Newest"),
+    NAME("Name"),
+    SIZE("Size"),
+    PROGRESS("Progress"),
+    SPEED("Speed")
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DownloadsScreen(
     tasks: List<DownloadTaskSnapshot>,
+    speedHistory: List<Long>,
+    wifiShareActive: Boolean,
+    onOpenWifiShare: () -> Unit,
     onOpenAddDialog: () -> Unit,
     onOpenBrowser: () -> Unit,
     onOpenDetail: (Long) -> Unit,
@@ -91,10 +106,25 @@ fun DownloadsScreen(
     onResumeAll: () -> Unit
 ) {
     var filter by remember { mutableStateOf(TaskFilter.ALL) }
+    var sort by remember { mutableStateOf(TaskSort.NEWEST) }
+    var showSortMenu by remember { mutableStateOf(false) }
+    var showSearch by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
     var pendingDeleteTask by remember { mutableStateOf<DownloadTaskSnapshot?>(null) }
 
-    val filtered = remember(tasks, filter) {
-        when (filter) {
+    fun countFor(f: TaskFilter): Int = when (f) {
+        TaskFilter.ALL -> tasks.size
+        TaskFilter.ACTIVE -> tasks.count {
+            it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.QUEUED ||
+                it.status == DownloadStatus.PROBING || it.status == DownloadStatus.VERIFYING
+        }
+        TaskFilter.PAUSED -> tasks.count { it.status == DownloadStatus.PAUSED }
+        TaskFilter.COMPLETED -> tasks.count { it.status == DownloadStatus.COMPLETED }
+        TaskFilter.FAILED -> tasks.count { it.status == DownloadStatus.FAILED }
+    }
+
+    val filtered = remember(tasks, filter, sort, searchQuery) {
+        val byFilter = when (filter) {
             TaskFilter.ALL -> tasks
             TaskFilter.ACTIVE -> tasks.filter {
                 it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.QUEUED ||
@@ -103,6 +133,17 @@ fun DownloadsScreen(
             TaskFilter.PAUSED -> tasks.filter { it.status == DownloadStatus.PAUSED }
             TaskFilter.COMPLETED -> tasks.filter { it.status == DownloadStatus.COMPLETED }
             TaskFilter.FAILED -> tasks.filter { it.status == DownloadStatus.FAILED }
+        }
+        val q = searchQuery.trim().lowercase()
+        val byQuery = if (q.isEmpty()) byFilter else byFilter.filter { t ->
+            t.fileName.lowercase().contains(q) || t.mirrors.any { it.host.lowercase().contains(q) }
+        }
+        when (sort) {
+            TaskSort.NEWEST -> byQuery.sortedByDescending { it.createdAt }
+            TaskSort.NAME -> byQuery.sortedBy { it.fileName.lowercase() }
+            TaskSort.SIZE -> byQuery.sortedByDescending { it.totalBytes }
+            TaskSort.PROGRESS -> byQuery.sortedByDescending { it.progress }
+            TaskSort.SPEED -> byQuery.sortedByDescending { it.speedBytesPerSec }
         }
     }
 
@@ -126,6 +167,42 @@ fun DownloadsScreen(
                     }
                 },
                 actions = {
+                    IconButton(onClick = {
+                        showSearch = !showSearch
+                        if (!showSearch) searchQuery = ""
+                    }) {
+                        Icon(
+                            if (showSearch) androidx.compose.material.icons.Icons.Rounded.Close
+                            else androidx.compose.material.icons.Icons.Rounded.Search,
+                            contentDescription = "Search downloads"
+                        )
+                    }
+                    Box {
+                        IconButton(onClick = { showSortMenu = true }) {
+                            Icon(androidx.compose.material.icons.Icons.AutoMirrored.Rounded.Sort, contentDescription = "Sort")
+                        }
+                        androidx.compose.material3.DropdownMenu(
+                            expanded = showSortMenu,
+                            onDismissRequest = { showSortMenu = false }
+                        ) {
+                            TaskSort.entries.forEach { entry ->
+                                androidx.compose.material3.DropdownMenuItem(
+                                    text = { Text(if (sort == entry) "✓ ${entry.label}" else entry.label) },
+                                    onClick = {
+                                        sort = entry
+                                        showSortMenu = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+                    IconButton(onClick = onOpenWifiShare) {
+                        Icon(
+                            androidx.compose.material.icons.Icons.Rounded.Wifi,
+                            contentDescription = "Wi-Fi Transfer",
+                            tint = if (wifiShareActive) Color(0xFF10B981) else MaterialTheme.colorScheme.onSurface
+                        )
+                    }
                     if (activeTasks.isNotEmpty()) {
                         IconButton(onClick = onPauseAll) {
                             Icon(Icons.Rounded.Pause, contentDescription = "Pause all")
@@ -134,9 +211,6 @@ fun DownloadsScreen(
                         IconButton(onClick = onResumeAll) {
                             Icon(Icons.Rounded.PlayArrow, contentDescription = "Resume all")
                         }
-                    }
-                    IconButton(onClick = onOpenBrowser) {
-                        Icon(Icons.Rounded.Language, contentDescription = "Open browser")
                     }
                 }
             )
@@ -152,15 +226,29 @@ fun DownloadsScreen(
                 .fillMaxSize()
                 .padding(padding)
         ) {
+            if (showSearch) {
+                androidx.compose.material3.OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = { Text("Search filename or mirror host…") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(99.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                )
+            }
+
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 items(TaskFilter.entries) { entry ->
+                    val count = countFor(entry)
                     FilterChip(
                         selected = filter == entry,
                         onClick = { filter = entry },
-                        label = { Text(entry.label) }
+                        label = { Text(if (count > 0) "${entry.label} ($count)" else entry.label) }
                     )
                 }
             }
@@ -176,30 +264,43 @@ fun DownloadsScreen(
                     if (activeTasks.isNotEmpty()) {
                         item(key = "speed-banner") {
                             Surface(
-                                shape = RoundedCornerShape(16.dp),
-                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
+                                shape = RoundedCornerShape(18.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Row(
+                                Column(
                                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Icon(
-                                        Icons.Rounded.Speed,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary
-                                    )
-                                    Spacer(Modifier.width(12.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            Formatters.speed(totalSpeed),
-                                            style = MaterialTheme.typography.titleMedium,
-                                            fontWeight = FontWeight.Bold
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(
+                                            Icons.Rounded.Speed,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary
                                         )
-                                        Text(
-                                            "Combined throughput across $totalMirrors mirror source(s)",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        Spacer(Modifier.width(10.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                Formatters.speed(totalSpeed),
+                                                style = MaterialTheme.typography.titleMedium,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                            Text(
+                                                "Combined throughput across $totalMirrors mirror source(s)",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        val peak = speedHistory.maxOrNull() ?: totalSpeed
+                                        if (peak > 0L) {
+                                            StatusPill("Peak ${Formatters.speed(peak)}", MaterialTheme.colorScheme.primary)
+                                        }
+                                    }
+                                    if (speedHistory.size >= 2) {
+                                        com.mirrorpull.app.ui.components.SpeedSparkline(
+                                            samples = speedHistory,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            height = 40.dp
                                         )
                                     }
                                 }

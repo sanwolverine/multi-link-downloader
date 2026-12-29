@@ -71,6 +71,10 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
     val snackbarHostState = remember { SnackbarHostState() }
 
     val tasks by coordinator.tasks.collectAsState()
+    val totalSpeedHistory by coordinator.totalSpeedHistory.collectAsState()
+    val taskSpeedHistories by coordinator.taskSpeedHistories.collectAsState()
+    val lanShareUrl by coordinator.lanShareUrl.collectAsState()
+    val lanTransferEvents by coordinator.lanTransferEvents.collectAsState()
     val settings by coordinator.settingsRepository.settings.collectAsState()
     val hostRules by coordinator.hostRules.collectAsState()
     val mirrorPrompt by coordinator.mirrorPrompt.collectAsState()
@@ -83,6 +87,7 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
     var previousTab by remember { mutableStateOf(RootTab.DOWNLOADS) }
     var selectedTaskId by remember { mutableStateOf<Long?>(null) }
     var showAddDialog by remember { mutableStateOf(false) }
+    var showWifiShareDialog by remember { mutableStateOf(false) }
 
     var availableUpdate by remember { mutableStateOf<ReleaseUpdateInfo?>(null) }
     var isDownloadingUpdate by remember { mutableStateOf(false) }
@@ -181,12 +186,26 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
         snackbarHost = { SnackbarHost(snackbarHostState) },
         bottomBar = {
             if (selectedTask == null) {
+                val activeCount = tasks.count {
+                    it.status == com.mirrorpull.app.core.model.DownloadStatus.DOWNLOADING ||
+                        it.status == com.mirrorpull.app.core.model.DownloadStatus.QUEUED
+                }
                 NavigationBar {
                     RootTab.entries.forEach { tab ->
                         NavigationBarItem(
                             selected = currentTab == tab,
                             onClick = { navigateToTab(tab) },
-                            icon = { Icon(tab.icon, contentDescription = tab.label) },
+                            icon = {
+                                if (tab == RootTab.DOWNLOADS && activeCount > 0) {
+                                    androidx.compose.material3.BadgedBox(
+                                        badge = { androidx.compose.material3.Badge { Text("$activeCount") } }
+                                    ) {
+                                        Icon(tab.icon, contentDescription = tab.label)
+                                    }
+                                } else {
+                                    Icon(tab.icon, contentDescription = tab.label)
+                                }
+                            },
                             label = { Text(tab.label) }
                         )
                     }
@@ -244,14 +263,22 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
                     if (selectedTask != null) {
                         DownloadDetailScreen(
                             task = selectedTask,
+                            speedHistory = taskSpeedHistories[selectedTask.id].orEmpty(),
                             onBack = { selectedTaskId = null },
                             onPause = { coordinator.pauseTask(selectedTask.id) },
                             onStopAndKeep = { coordinator.stopAndKeepTask(selectedTask.id) },
                             onResume = { coordinator.startOrResumeTask(selectedTask.id) },
                             onDelete = { deleteFile -> coordinator.removeTask(selectedTask.id, deleteFile) },
                             onOpenFile = { coordinator.openCompletedFile(selectedTask) },
+                            onShareFile = { coordinator.shareCompletedFile(selectedTask) },
+                            onShareViaWifi = {
+                                coordinator.startLanShare(setOf(selectedTask.id))
+                                showWifiShareDialog = true
+                            },
                             onExportMetalink = { coordinator.exportMetalink(selectedTask) },
                             onAddMirror = { url -> coordinator.addMirrorToTaskByUrl(selectedTask.id, url) },
+                            onPauseMirror = { mid -> coordinator.pauseMirror(selectedTask.id, mid) },
+                            onResumeMirror = { mid -> coordinator.resumeMirror(selectedTask.id, mid) },
                             onRemoveMirror = { mid -> coordinator.removeMirror(selectedTask.id, mid) },
                             onRefreshMirrorInBrowser = { mirror ->
                                 coordinator.requestMirrorRefresh(selectedTask.id, mirror)
@@ -267,6 +294,12 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
                         when (currentTab) {
                             RootTab.DOWNLOADS -> DownloadsScreen(
                                 tasks = tasks,
+                                speedHistory = totalSpeedHistory,
+                                wifiShareActive = lanShareUrl != null,
+                                onOpenWifiShare = {
+                                    if (lanShareUrl == null) coordinator.startLanShare(null)
+                                    showWifiShareDialog = true
+                                },
                                 onOpenAddDialog = { showAddDialog = true },
                                 onOpenBrowser = { navigateToTab(RootTab.BROWSER) },
                                 onOpenDetail = { selectedTaskId = it },
@@ -425,9 +458,42 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
                     coordinator.createTaskFromMultipleUrls(urls, name, algo, hex)
                 }
             },
+            onSubmitBatch = { urls ->
+                scope.launch {
+                    urls.forEach { url ->
+                        coordinator.createTaskFromMultipleUrls(listOf(url))
+                    }
+                }
+            },
             onImportMetalink = { xml ->
                 coordinator.importMetalinkXml(xml)
             }
+        )
+    }
+
+    if (showWifiShareDialog && lanShareUrl != null) {
+        val activeUrl = lanShareUrl!!
+        com.mirrorpull.app.ui.components.WifiShareDialog(
+            serverUrl = activeUrl,
+            events = lanTransferEvents,
+            onCopyUrl = {
+                val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("url", activeUrl))
+                scope.launch { snackbarHostState.showSnackbar("Copied $activeUrl") }
+            },
+            onShareUrl = {
+                val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(android.content.Intent.EXTRA_TEXT, activeUrl)
+                }
+                runCatching { context.startActivity(android.content.Intent.createChooser(intent, "Share Wi-Fi Transfer URL")) }
+            },
+            onStop = {
+                coordinator.stopLanShare()
+                showWifiShareDialog = false
+                scope.launch { snackbarHostState.showSnackbar("Wi-Fi Transfer stopped") }
+            },
+            onDismiss = { showWifiShareDialog = false }
         )
     }
 

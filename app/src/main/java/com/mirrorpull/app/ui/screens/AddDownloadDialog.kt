@@ -39,19 +39,38 @@ fun AddDownloadDialog(
     defaultAlgo: HashAlgorithm,
     onDismiss: () -> Unit,
     onSubmitUrls: (urls: List<String>, customFileName: String?, algo: HashAlgorithm?, expectedHex: String?) -> Unit,
+    onSubmitBatch: (urls: List<String>) -> Unit,
     onImportMetalink: (xml: String) -> Unit
 ) {
+    val context = androidx.compose.ui.platform.LocalContext.current
     var urlsText by remember { mutableStateOf("") }
     var fileName by remember { mutableStateOf("") }
     var expectedHash by remember { mutableStateOf("") }
     var selectedAlgo by remember { mutableStateOf(defaultAlgo) }
-    var showMetalinkMode by remember { mutableStateOf(false) }
+    var inputMode by remember { mutableStateOf(0) } // 0 = Mirrors (1 file), 1 = Batch (separate), 2 = Metalink
     var metalinkXml by remember { mutableStateOf("") }
+
+    val clipboardPreview = remember {
+        runCatching {
+            val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+        }.getOrNull()?.takeIf { com.mirrorpull.app.core.engine.UrlBatchExpander.containsHttpUrl(it) }
+    }
+
+    val expandedUrls = remember(urlsText) {
+        com.mirrorpull.app.core.engine.UrlBatchExpander.expandInput(urlsText)
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
-            Text(if (showMetalinkMode) "Import Metalink (.meta4)" else "Add Download / Mirrors")
+            Text(
+                when (inputMode) {
+                    1 -> "Batch Download"
+                    2 -> "Import Metalink (.meta4)"
+                    else -> "Add Download / Mirrors"
+                }
+            )
         },
         text = {
             Column(
@@ -60,20 +79,25 @@ fun AddDownloadDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     FilterChip(
-                        selected = !showMetalinkMode,
-                        onClick = { showMetalinkMode = false },
-                        label = { Text("URL(s)") }
+                        selected = inputMode == 0,
+                        onClick = { inputMode = 0 },
+                        label = { Text("Mirrors") }
                     )
                     FilterChip(
-                        selected = showMetalinkMode,
-                        onClick = { showMetalinkMode = true },
-                        label = { Text("Metalink XML") }
+                        selected = inputMode == 1,
+                        onClick = { inputMode = 1 },
+                        label = { Text("Batch") }
+                    )
+                    FilterChip(
+                        selected = inputMode == 2,
+                        onClick = { inputMode = 2 },
+                        label = { Text("Metalink") }
                     )
                 }
 
-                if (showMetalinkMode) {
+                if (inputMode == 2) {
                     OutlinedTextField(
                         value = metalinkXml,
                         onValueChange = { metalinkXml = it },
@@ -83,8 +107,23 @@ fun AddDownloadDialog(
                         modifier = Modifier.fillMaxWidth()
                     )
                 } else {
+                    if (!clipboardPreview.isNullOrBlank()) {
+                        OutlinedButton(
+                            onClick = {
+                                val pasted = com.mirrorpull.app.core.engine.UrlBatchExpander.expandInput(clipboardPreview)
+                                urlsText = if (pasted.isNotEmpty()) pasted.joinToString("\n") else clipboardPreview.trim()
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Paste link from clipboard", maxLines = 1)
+                        }
+                    }
                     Text(
-                        "Paste one link, or multiple mirror links (one per line) for the same file.",
+                        if (inputMode == 1) {
+                            "Each URL starts a separate download. Supports ranges like https://site.com/part[01-05].zip"
+                        } else {
+                            "Paste one link, or multiple mirror links (one per line) for the same file."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -92,33 +131,46 @@ fun AddDownloadDialog(
                         value = urlsText,
                         onValueChange = { urlsText = it },
                         label = { Text("Download URL(s)") },
-                        placeholder = { Text("https://mirror1.example/file.zip\nhttps://mirror2.example/file.zip") },
+                        placeholder = {
+                            Text(
+                                if (inputMode == 1) "https://example.com/file[01-05].zip"
+                                else "https://mirror1.example/file.zip\nhttps://mirror2.example/file.zip"
+                            )
+                        },
                         minLines = 3,
                         maxLines = 6,
                         modifier = Modifier.fillMaxWidth()
                     )
-                    OutlinedTextField(
-                        value = fileName,
-                        onValueChange = { fileName = it },
-                        label = { Text("File name (optional)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = expectedHash,
-                        onValueChange = { expectedHash = it },
-                        label = { Text("Expected checksum (optional)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    if (expectedHash.isNotBlank()) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            HashAlgorithm.entries.forEach { algo ->
-                                FilterChip(
-                                    selected = selectedAlgo == algo,
-                                    onClick = { selectedAlgo = algo },
-                                    label = { Text(algo.displayName) }
-                                )
+                    if (expandedUrls.size > 1) {
+                        StatusPill(
+                            text = if (inputMode == 1) "${expandedUrls.size} files ready" else "${expandedUrls.size} mirrors ready",
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    if (inputMode == 0) {
+                        OutlinedTextField(
+                            value = fileName,
+                            onValueChange = { fileName = it },
+                            label = { Text("File name (optional)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = expectedHash,
+                            onValueChange = { expectedHash = it },
+                            label = { Text("Expected checksum (optional)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        if (expectedHash.isNotBlank()) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                HashAlgorithm.entries.forEach { algo ->
+                                    FilterChip(
+                                        selected = selectedAlgo == algo,
+                                        onClick = { selectedAlgo = algo },
+                                        label = { Text(algo.displayName) }
+                                    )
+                                }
                             }
                         }
                     }
@@ -128,16 +180,18 @@ fun AddDownloadDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    if (showMetalinkMode) {
-                        if (metalinkXml.isNotBlank()) {
+                    when (inputMode) {
+                        2 -> if (metalinkXml.isNotBlank()) {
                             onImportMetalink(metalinkXml)
                             onDismiss()
                         }
-                    } else {
-                        val urls = urlsText.lineSequence().map { it.trim() }.filter { it.isNotBlank() }.toList()
-                        if (urls.isNotEmpty()) {
+                        1 -> if (expandedUrls.isNotEmpty()) {
+                            onSubmitBatch(expandedUrls)
+                            onDismiss()
+                        }
+                        else -> if (expandedUrls.isNotEmpty()) {
                             onSubmitUrls(
-                                urls,
+                                expandedUrls,
                                 fileName.trim().ifBlank { null },
                                 if (expectedHash.isNotBlank()) selectedAlgo else null,
                                 expectedHash.trim().ifBlank { null }
@@ -147,7 +201,13 @@ fun AddDownloadDialog(
                     }
                 }
             ) {
-                Text(if (showMetalinkMode) "Import" else "Download")
+                Text(
+                    when (inputMode) {
+                        2 -> "Import"
+                        1 -> "Queue (${expandedUrls.size.coerceAtLeast(1)})"
+                        else -> "Download"
+                    }
+                )
             }
         },
         dismissButton = {

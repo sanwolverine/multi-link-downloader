@@ -296,3 +296,146 @@ fun DeleteConfirmDialog(
         }
     )
 }
+
+/**
+ * Smooth filled area sparkline for live download throughput (AB Download Manager / IDM style).
+ */
+@Composable
+fun SpeedSparkline(
+    samples: List<Long>,
+    color: Color = MaterialTheme.colorScheme.primary,
+    modifier: Modifier = Modifier,
+    height: Dp = 44.dp
+) {
+    Canvas(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(height)
+            .clip(RoundedCornerShape(10.dp))
+            .background(color.copy(alpha = 0.08f))
+    ) {
+        if (samples.size < 2) return@Canvas
+        val maxVal = samples.maxOrNull()?.coerceAtLeast(1024L)?.toFloat() ?: 1024f
+        val padY = 6f
+        val usableH = (size.height - padY * 2f).coerceAtLeast(1f)
+        val stepX = size.width / (samples.size - 1).coerceAtLeast(1).toFloat()
+
+        val linePath = androidx.compose.ui.graphics.Path()
+        val fillPath = androidx.compose.ui.graphics.Path()
+        samples.forEachIndexed { i, raw ->
+            val x = i * stepX
+            val y = size.height - padY - ((raw.toFloat() / maxVal) * usableH)
+            if (i == 0) {
+                linePath.moveTo(x, y)
+                fillPath.moveTo(x, size.height)
+                fillPath.lineTo(x, y)
+            } else {
+                val prevX = (i - 1) * stepX
+                val prevY = size.height - padY - ((samples[i - 1].toFloat() / maxVal) * usableH)
+                val cx = (prevX + x) / 2f
+                linePath.cubicTo(cx, prevY, cx, y, x, y)
+                fillPath.cubicTo(cx, prevY, cx, y, x, y)
+            }
+        }
+        fillPath.lineTo(size.width, size.height)
+        fillPath.close()
+
+        drawPath(
+            path = fillPath,
+            brush = androidx.compose.ui.graphics.Brush.verticalGradient(
+                colors = listOf(color.copy(alpha = 0.35f), color.copy(alpha = 0.02f))
+            )
+        )
+        drawPath(
+            path = linePath,
+            color = color,
+            style = androidx.compose.ui.graphics.drawscope.Stroke(
+                width = 3f,
+                cap = androidx.compose.ui.graphics.StrokeCap.Round
+            )
+        )
+    }
+}
+
+@Composable
+fun WifiShareDialog(
+    serverUrl: String,
+    events: List<com.mirrorpull.app.core.transfer.TransferLogEvent>,
+    onCopyUrl: () -> Unit,
+    onShareUrl: () -> Unit,
+    onStop: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Wi-Fi Transfer Active") },
+        text = {
+            androidx.compose.foundation.layout.Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    "Open this address on any PC, tablet, or phone on the same Wi-Fi to download shared files or upload files directly into MirrorPull:",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = serverUrl,
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace
+                        ),
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    androidx.compose.material3.OutlinedButton(
+                        onClick = onCopyUrl,
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Copy URL") }
+                    androidx.compose.material3.OutlinedButton(
+                        onClick = onShareUrl,
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Share") }
+                }
+                if (events.isNotEmpty()) {
+                    Text("Recent transfers", style = MaterialTheme.typography.labelMedium)
+                    events.take(4).forEach { ev ->
+                        val arrow = if (ev.direction == "SENT") "↑ Sent" else "↓ Received"
+                        val badgeCol = if (ev.direction == "SENT") Color(0xFF0EA5E9) else Color(0xFF10B981)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                ev.fileName,
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            StatusPill("$arrow ${Formatters.bytes(ev.bytes)}", badgeCol)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            androidx.compose.material3.Button(
+                onClick = onStop,
+                colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                    containerColor = Color(0xFFEF4444),
+                    contentColor = Color.White
+                )
+            ) { Text("Stop Server") }
+        },
+        dismissButton = {
+            androidx.compose.material3.TextButton(onClick = onDismiss) { Text("Keep Running") }
+        }
+    )
+}

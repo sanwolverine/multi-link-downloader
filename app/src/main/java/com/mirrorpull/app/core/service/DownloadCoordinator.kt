@@ -140,6 +140,32 @@ class DownloadCoordinator(
     private val lastPersistMs = ConcurrentHashMap<Long, Long>()
     private val lastPersistedChunkCount = ConcurrentHashMap<Long, Int>()
 
+    private val totalSpeedRing = ArrayDeque<Long>(40)
+    private val _totalSpeedHistory = MutableStateFlow<List<Long>>(emptyList())
+    val totalSpeedHistory: StateFlow<List<Long>> = _totalSpeedHistory.asStateFlow()
+
+    private val taskSpeedRings = ConcurrentHashMap<Long, ArrayDeque<Long>>()
+    private val _taskSpeedHistories = MutableStateFlow<Map<Long, List<Long>>>(emptyMap())
+    val taskSpeedHistories: StateFlow<Map<Long, List<Long>>> = _taskSpeedHistories.asStateFlow()
+
+    private fun recordSpeedSample(taskId: Long, taskSpeed: Long) {
+        val ring = taskSpeedRings.getOrPut(taskId) { ArrayDeque(40) }
+        synchronized(ring) {
+            if (ring.size >= 40) ring.removeFirst()
+            ring.addLast(taskSpeed.coerceAtLeast(0L))
+            val copy = ring.toList()
+            _taskSpeedHistories.value = _taskSpeedHistories.value + (taskId to copy)
+        }
+        val combined = _tasks.value
+            .filter { it.status == DownloadStatus.DOWNLOADING }
+            .sumOf { it.speedBytesPerSec }
+        synchronized(totalSpeedRing) {
+            if (totalSpeedRing.size >= 40) totalSpeedRing.removeFirst()
+            totalSpeedRing.addLast(combined.coerceAtLeast(0L))
+            _totalSpeedHistory.value = totalSpeedRing.toList()
+        }
+    }
+
     @Volatile private var cachedHttpClient: OkHttpClient? = null
     @Volatile private var cachedClientKey: String = ""
 
@@ -621,6 +647,7 @@ class DownloadCoordinator(
                 completedAt = if (event.status == DownloadStatus.COMPLETED) System.currentTimeMillis() else t.completedAt
             )
         }
+        recordSpeedSample(taskId, event.speedBytesPerSec)
 
         val now = System.currentTimeMillis()
         val last = lastPersistMs[taskId] ?: 0L
@@ -687,7 +714,12 @@ class DownloadCoordinator(
     fun undoLastDelete() {
         val pending = _pendingUndoDelete.value ?: return
         _pendingUndoDelete.value = null
-        updateTaskList { list -> (listOf(pending.snapshot) + list).sortedByDescending { it.createdAt } }
+        val restored = when (pending.snapshot.status) {
+            DownloadStatus.DOWNLOADING, DownloadStatus.PROBING, DownloadStatus.VERIFYING ->
+                pending.snapshot.copy(status = DownloadStatus.PAUSED, speedBytesPerSec = 0L, etaSeconds = null)
+            else -> pending.snapshot
+        }
+        updateTaskList { list -> (listOf(restored) + list).sortedByDescending { it.createdAt } }
     }
 
     fun commitPendingDelete() {
@@ -716,6 +748,40 @@ class DownloadCoordinator(
 
     fun removeHostLimit(host: String) {
         hostLimiter.removeRule(host)
+    }
+
+    fun pauseMirror(taskId: Long, mirrorId: Long) {
+        scope.launch {
+            runningHandles[taskId]?.pauseMirror(mirrorId)
+            updateTask(taskId) { t ->
+                t.copy(
+                    mirrors = t.mirrors.map { m ->
+                        if (m.id == mirrorId) m.copy(status = MirrorStatus.PAUSED, speedBytesPerSec = 0L) else m
+                    }
+                )
+            }
+            val m = _tasks.value.firstOrNull { it.id == taskId }?.mirrors?.firstOrNull { it.id == mirrorId }
+            if (m != null) {
+                mirrorDao.updateState(mirrorId, MirrorStatus.PAUSED.name, m.bytesDownloaded, m.errorCount, m.lastError, m.latencyMs)
+            }
+        }
+    }
+
+    fun resumeMirror(taskId: Long, mirrorId: Long) {
+        scope.launch {
+            updateTask(taskId) { t ->
+                t.copy(
+                    mirrors = t.mirrors.map { m ->
+                        if (m.id == mirrorId) m.copy(status = MirrorStatus.IDLE, errorCount = 0, lastError = null) else m
+                    }
+                )
+            }
+            val m = _tasks.value.firstOrNull { it.id == taskId }?.mirrors?.firstOrNull { it.id == mirrorId }
+            if (m != null) {
+                mirrorDao.updateState(mirrorId, MirrorStatus.IDLE.name, m.bytesDownloaded, 0, null, m.latencyMs)
+            }
+            runningHandles[taskId]?.resumeMirror(mirrorId)
+        }
     }
 
     fun removeMirror(taskId: Long, mirrorId: Long) {
@@ -885,6 +951,164 @@ class DownloadCoordinator(
         }
     }
 
+    fun shareCompletedFile(task: DownloadTaskSnapshot) {
+        runCatching {
+            val file = File(task.savePath)
+            val pubUri = task.publicUri?.let { runCatching { Uri.parse(it) }.getOrNull() }
+            val uri = when {
+                pubUri != null -> pubUri
+                file.exists() -> FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                else -> {
+                    _messages.tryEmit("File no longer exists on disk")
+                    return
+                }
+            }
+            val mime = task.mimeType ?: MimeTypeMap.getSingleton()
+                .getMimeTypeFromExtension(task.fileName.substringAfterLast('.', "").lowercase()) ?: "*/*"
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = mime
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(Intent.createChooser(intent, "Share ${task.fileName}").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }.onFailure {
+            _messages.tryEmit("Unable to share file: ${it.message}")
+        }
+    }
+
+    private val _lanShareUrl = MutableStateFlow<String?>(null)
+    val lanShareUrl: StateFlow<String?> = _lanShareUrl.asStateFlow()
+
+    private val _lanTransferEvents = MutableStateFlow<List<com.mirrorpull.app.core.transfer.TransferLogEvent>>(emptyList())
+    val lanTransferEvents: StateFlow<List<com.mirrorpull.app.core.transfer.TransferLogEvent>> = _lanTransferEvents.asStateFlow()
+
+    private var lanServer: com.mirrorpull.app.core.transfer.LanTransferServer? = null
+    @Volatile private var lanSharedTaskIds: Set<Long>? = null
+
+    fun startLanShare(onlyTaskIds: Set<Long>? = null): String {
+        lanSharedTaskIds = onlyTaskIds
+        lanServer?.takeIf { it.isRunning }?.let {
+            val url = it.serverUrl()
+            _lanShareUrl.value = url
+            return url
+        }
+        val uploadTmp = File(context.cacheDir, "lan_uploads").apply { mkdirs() }
+        val server = com.mirrorpull.app.core.transfer.LanTransferServer(
+            sharedFilesProvider = {
+                val filterIds = lanSharedTaskIds
+                _tasks.value
+                    .filter { t ->
+                        t.status == DownloadStatus.COMPLETED && (filterIds == null || t.id in filterIds)
+                    }
+                    .mapNotNull { t ->
+                        val local = File(t.savePath)
+                        val pubUri = t.publicUri?.let { runCatching { Uri.parse(it) }.getOrNull() }
+                        if (!local.exists() && pubUri == null) return@mapNotNull null
+                        val mime = t.mimeType ?: MimeTypeMap.getSingleton()
+                            .getMimeTypeFromExtension(t.fileName.substringAfterLast('.', "").lowercase())
+                            ?: "application/octet-stream"
+                        com.mirrorpull.app.core.transfer.SharedFileItem(
+                            id = t.id.toString(),
+                            fileName = t.fileName,
+                            sizeBytes = if (local.exists()) local.length() else t.totalBytes.coerceAtLeast(0L),
+                            mimeType = mime,
+                            openStream = {
+                                if (pubUri != null) {
+                                    runCatching { context.contentResolver.openInputStream(pubUri) }.getOrNull()
+                                } else {
+                                    runCatching { local.inputStream() }.getOrNull()
+                                }
+                            }
+                        )
+                    }
+            },
+            uploadTempDir = uploadTmp,
+            onFileUploaded = { fileName, tempFile, bytes ->
+                scope.launch { importUploadedFile(fileName, tempFile, bytes) }
+            },
+            onTransferEvent = { ev ->
+                _lanTransferEvents.value = (listOf(ev) + _lanTransferEvents.value).take(30)
+            }
+        )
+        val url = server.start()
+        lanServer = server
+        _lanShareUrl.value = url
+        return url
+    }
+
+    fun stopLanShare() {
+        lanServer?.stop()
+        lanServer = null
+        lanSharedTaskIds = null
+        _lanShareUrl.value = null
+    }
+
+    private suspend fun importUploadedFile(fileName: String, tempFile: File, bytes: Long) {
+        withContext(Dispatchers.IO) {
+            val clean = HttpHeaderUtils.sanitizeFileName(fileName)
+            val category = HttpHeaderUtils.categorize(clean, null)
+            val mime = MimeTypeMap.getSingleton()
+                .getMimeTypeFromExtension(clean.substringAfterLast('.', "").lowercase())
+                ?: "application/octet-stream"
+            val dest = resolveOutputFile(clean, category, settingsRepository.settings.value)
+            runCatching {
+                tempFile.copyTo(dest, overwrite = true)
+                tempFile.delete()
+            }
+            val now = System.currentTimeMillis()
+            val taskId = downloadDao.insert(
+                DownloadEntity(
+                    fileName = dest.name,
+                    normalizedFileName = HttpHeaderUtils.normalizeFileName(dest.name),
+                    savePath = dest.absolutePath,
+                    publicUri = null,
+                    category = category.name,
+                    mimeType = mime,
+                    totalBytes = bytes,
+                    downloadedBytes = bytes,
+                    status = DownloadStatus.COMPLETED.name,
+                    expectedChecksumAlgo = null,
+                    expectedChecksumHex = null,
+                    computedChecksumHex = null,
+                    verificationStatus = VerificationStatus.NONE.name,
+                    fingerprintSerialized = null,
+                    errorMessage = null,
+                    createdAt = now,
+                    completedAt = now
+                )
+            )
+            val snapshot = DownloadTaskSnapshot(
+                id = taskId,
+                fileName = dest.name,
+                normalizedFileName = HttpHeaderUtils.normalizeFileName(dest.name),
+                savePath = dest.absolutePath,
+                category = category,
+                mimeType = mime,
+                totalBytes = bytes,
+                downloadedBytes = bytes,
+                speedBytesPerSec = 0L,
+                etaSeconds = 0L,
+                status = DownloadStatus.COMPLETED,
+                mirrors = emptyList(),
+                chunks = emptyList(),
+                expectedChecksumAlgo = null,
+                expectedChecksumHex = null,
+                computedChecksumHex = null,
+                verificationStatus = VerificationStatus.NONE,
+                fingerprint = null,
+                createdAt = now,
+                completedAt = now
+            )
+            val exported = exportToPublicDownloadsIfNeeded(snapshot)
+            val finalSnap = if (exported != null) {
+                downloadDao.updatePublicUri(taskId, exported.toString())
+                snapshot.copy(publicUri = exported.toString())
+            } else snapshot
+            updateTaskList { list -> listOf(finalSnap) + list }
+            _messages.tryEmit("Received via Wi-Fi: ${dest.name}")
+        }
+    }
+
     suspend fun addBookmark(title: String, url: String) {
         browserDao.insertBookmark(BrowserBookmarkEntity(title = title.ifBlank { url }, url = url))
     }
@@ -1049,10 +1273,24 @@ class DownloadCoordinator(
         val ext = result.algorithm.name.lowercase()
         val receiptName = "${task.fileName}.$ext"
         val content = "$hex  ${task.fileName}\n"
+        val settings = settingsRepository.settings.value
+
+        if (settings.customDownloadTreeUri.isNotBlank()) {
+            val wroteSaf = runCatching {
+                val root = DocumentFile.fromTreeUri(context, Uri.parse(settings.customDownloadTreeUri)) ?: return@runCatching false
+                val targetDir = if (settings.autoCategorize) {
+                    root.findFile(task.category.folderName) ?: root.createDirectory(task.category.folderName) ?: root
+                } else root
+                targetDir.findFile(receiptName)?.delete()
+                val doc = targetDir.createFile("text/plain", receiptName) ?: return@runCatching false
+                context.contentResolver.openOutputStream(doc.uri)?.use { it.write(content.toByteArray()) } ?: return@runCatching false
+                true
+            }.getOrDefault(false)
+            if (wroteSaf) return
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             runCatching {
-                val settings = settingsRepository.settings.value
                 val relativePath = if (settings.autoCategorize) {
                     "${Environment.DIRECTORY_DOWNLOADS}/MirrorPull/${task.category.folderName}/"
                 } else {
@@ -1155,7 +1393,7 @@ class DownloadCoordinator(
                 val parts = line.split("|")
                 if (parts.size == 3) {
                     val host = parts[0].trim()
-                    val max = parts[1].toIntOrNull()?.coerceIn(1, 8) ?: return@forEach
+                    val max = parts[1].toIntOrNull()?.coerceIn(1, 16) ?: return@forEach
                     val auto = parts[2] == "1"
                     if (host.isNotBlank()) put(host, HostConnectionRule(host, max, auto))
                 }

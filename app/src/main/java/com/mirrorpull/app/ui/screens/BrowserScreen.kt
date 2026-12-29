@@ -1,7 +1,10 @@
 package com.mirrorpull.app.ui.screens
 
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
@@ -16,6 +19,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -39,20 +43,33 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PrivacyTip
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.TravelExplore
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -172,6 +189,10 @@ fun BrowserScreen(
     val sniffedLinks = remember { mutableStateListOf<SniffedLink>() }
     var showSniffedSheet by remember { mutableStateOf(false) }
     var showBookmarksSheet by remember { mutableStateOf(false) }
+    var showMoreMenu by remember { mutableStateOf(false) }
+    var showFindBar by remember { mutableStateOf(false) }
+    var findQuery by remember { mutableStateOf("") }
+    var sniffFilter by remember { mutableStateOf("ALL") } // ALL, VIDEO, AUDIO, FILES
 
     val supportsMultiProfile = remember {
         WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
@@ -516,6 +537,25 @@ fun BrowserScreen(
                     onValueChange = { addressInput = it },
                     singleLine = true,
                     placeholder = { Text(if (activeTab.isPrivate) "Private URL or search" else "Enter URL or search") },
+                    leadingIcon = if (activeTab.url.startsWith("https://")) {
+                        {
+                            Icon(
+                                Icons.Rounded.Lock,
+                                contentDescription = "Secure HTTPS",
+                                modifier = Modifier.size(16.dp),
+                                tint = Color(0xFF10B981)
+                            )
+                        }
+                    } else if (activeTab.url.startsWith("http://")) {
+                        {
+                            Icon(
+                                Icons.Rounded.LockOpen,
+                                contentDescription = "Unencrypted HTTP",
+                                modifier = Modifier.size(16.dp),
+                                tint = Color(0xFFF59E0B)
+                            )
+                        }
+                    } else null,
                     trailingIcon = if (addressInput.isNotEmpty()) {
                         {
                             IconButton(
@@ -537,58 +577,225 @@ fun BrowserScreen(
                 ) {
                     Icon(Icons.Rounded.Refresh, contentDescription = "Reload")
                 }
+                Box {
+                    IconButton(onClick = { showMoreMenu = true }, modifier = Modifier.size(36.dp)) {
+                        Icon(Icons.Rounded.MoreVert, contentDescription = "Browser menu")
+                    }
+                    DropdownMenu(expanded = showMoreMenu, onDismissRequest = { showMoreMenu = false }) {
+                        DropdownMenuItem(
+                            text = { Text("Scan page for links") },
+                            leadingIcon = { Icon(Icons.Rounded.TravelExplore, null) },
+                            onClick = {
+                                showMoreMenu = false
+                                val wv = webViews[activeTab.id]
+                                if (wv == null) {
+                                    Toast.makeText(context, "Open a page first", Toast.LENGTH_SHORT).show()
+                                    return@DropdownMenuItem
+                                }
+                                val js = """
+                                    (function() {
+                                      var exts = /\.(mp4|mkv|webm|avi|mov|flv|m3u8|mp3|m4a|flac|wav|ogg|aac|zip|rar|7z|tar|gz|xz|bz2|iso|apk|pdf|exe|dmg|deb|msi|bin|epub)(\?|$|#)/i;
+                                      var found = new Set();
+                                      document.querySelectorAll('a[href], video[src], audio[src], source[src]').forEach(function(el) {
+                                        var raw = el.getAttribute('href') || el.getAttribute('src') || '';
+                                        if (!raw) return;
+                                        try {
+                                          var abs = new URL(raw, location.href).href;
+                                          if ((abs.startsWith('http://') || abs.startsWith('https://')) &&
+                                              (el.tagName === 'VIDEO' || el.tagName === 'AUDIO' || el.tagName === 'SOURCE' || exts.test(abs))) {
+                                            found.add(abs);
+                                          }
+                                        } catch(e) {}
+                                      });
+                                      return JSON.stringify(Array.from(found).slice(0, 60));
+                                    })();
+                                """.trimIndent()
+                                wv.evaluateJavascript(js) { rawJson ->
+                                    val urls = runCatching {
+                                        val arr = org.json.JSONArray(org.json.JSONTokener(rawJson).nextValue() as String)
+                                        (0 until arr.length()).map { arr.getString(it) }
+                                    }.getOrDefault(emptyList())
+                                    if (urls.isEmpty()) {
+                                        Toast.makeText(context, "No downloadable links found on page", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        val pageUrl = activeTab.cachedUrl.ifBlank { activeTab.url }
+                                        val ua = activeTab.cachedUserAgent.ifBlank { null }
+                                        var added = 0
+                                        urls.forEach { linkUrl ->
+                                            if (sniffedLinks.none { it.url == linkUrl }) {
+                                                val hdrs = captureHeaders(activeTab, linkUrl, pageUrl, ua)
+                                                val fname = HttpHeaderUtils.extractFileName(null, linkUrl)
+                                                sniffedLinks.add(0, SniffedLink(linkUrl, fname, null, -1L, hdrs, pageUrl, isPrivate = activeTab.isPrivate))
+                                                added++
+                                            }
+                                        }
+                                        Toast.makeText(context, "Found ${urls.size} link(s) ($added new)", Toast.LENGTH_SHORT).show()
+                                        showSniffedSheet = true
+                                    }
+                                }
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Find in page") },
+                            leadingIcon = { Icon(Icons.Rounded.Search, null) },
+                            onClick = {
+                                showMoreMenu = false
+                                showFindBar = !showFindBar
+                                if (!showFindBar) {
+                                    webViews[activeTab.id]?.clearMatches()
+                                    findQuery = ""
+                                }
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Copy URL") },
+                            leadingIcon = { Icon(Icons.Rounded.ContentCopy, null) },
+                            onClick = {
+                                showMoreMenu = false
+                                val cur = activeTab.url.ifBlank { addressInput.trim() }
+                                if (cur.isNotBlank()) {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cm.setPrimaryClip(ClipData.newPlainText("url", cur))
+                                    Toast.makeText(context, "URL copied", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Share page") },
+                            leadingIcon = { Icon(Icons.Rounded.Share, null) },
+                            onClick = {
+                                showMoreMenu = false
+                                val cur = activeTab.url.ifBlank { addressInput.trim() }
+                                if (cur.isNotBlank()) {
+                                    val intent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_TEXT, cur)
+                                    }
+                                    runCatching { context.startActivity(Intent.createChooser(intent, "Share page")) }
+                                }
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Open in external browser") },
+                            leadingIcon = { Icon(Icons.AutoMirrored.Rounded.OpenInNew, null) },
+                            onClick = {
+                                showMoreMenu = false
+                                val cur = activeTab.url.ifBlank { addressInput.trim() }
+                                if (cur.startsWith("http")) {
+                                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(cur))) }
+                                }
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Clear browser cache") },
+                            leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null) },
+                            onClick = {
+                                showMoreMenu = false
+                                webViews.values.forEach { runCatching { it.clearCache(true) } }
+                                Toast.makeText(context, "Browser cache cleared", Toast.LENGTH_SHORT).show()
+                            }
+                        )
+                    }
+                }
+            }
+
+            if (showFindBar) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    OutlinedTextField(
+                        value = findQuery,
+                        onValueChange = { q ->
+                            findQuery = q
+                            val wv = webViews[activeTab.id]
+                            if (q.isBlank()) wv?.clearMatches() else wv?.findAllAsync(q)
+                        },
+                        singleLine = true,
+                        placeholder = { Text("Find in page…") },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(99.dp)
+                    )
+                    IconButton(onClick = { webViews[activeTab.id]?.findNext(false) }, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Rounded.KeyboardArrowUp, contentDescription = "Previous match")
+                    }
+                    IconButton(onClick = { webViews[activeTab.id]?.findNext(true) }, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Next match")
+                    }
+                    IconButton(onClick = {
+                        showFindBar = false
+                        findQuery = ""
+                        webViews[activeTab.id]?.clearMatches()
+                    }, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Close find")
+                    }
+                }
             }
 
             // Quick utility row
-            Row(
+            LazyRow(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 2.dp),
+                    .padding(vertical = 2.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                FilterChip(
-                    selected = adBlockOn,
-                    onClick = { adBlockOn = !adBlockOn },
-                    label = { Text("AdBlock") },
-                    leadingIcon = { Icon(Icons.Rounded.Shield, null, Modifier.size(16.dp)) }
-                )
-                FilterChip(
-                    selected = activeTab.desktopMode,
-                    onClick = {
-                        val nextDesktop = !activeTab.desktopMode
-                        activeTab.desktopMode = nextDesktop
-                        webViews[activeTab.id]?.let { wv ->
-                            wv.settings.userAgentString = if (nextDesktop) DESKTOP_USER_AGENT else null
-                            activeTab.cachedUserAgent = runCatching { wv.settings.userAgentString.orEmpty() }.getOrDefault("")
-                            if (activeTab.url.isNotBlank()) wv.reload()
-                        }
-                    },
-                    label = { Text("Desktop") },
-                    leadingIcon = { Icon(Icons.Rounded.DesktopWindows, null, Modifier.size(16.dp)) }
-                )
-                IconButton(
-                    onClick = {
-                        val curUrl = activeTab.url.ifBlank { addressInput.trim() }
-                        if (curUrl.isBlank()) return@IconButton
-                        val existing = bookmarks.firstOrNull { it.url == curUrl }
-                        if (existing != null) onDeleteBookmark(existing.id)
-                        else onAddBookmark(activeTab.title, curUrl)
-                    },
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    val curUrl = activeTab.url.ifBlank { addressInput.trim() }
-                    val isBookmarked = curUrl.isNotBlank() && bookmarks.any { it.url == curUrl }
-                    Icon(
-                        if (isBookmarked) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
-                        contentDescription = "Bookmark"
+                item {
+                    FilterChip(
+                        selected = adBlockOn,
+                        onClick = { adBlockOn = !adBlockOn },
+                        label = { Text("AdBlock") },
+                        leadingIcon = { Icon(Icons.Rounded.Shield, null, Modifier.size(16.dp)) }
                     )
                 }
-                IconButton(onClick = { showBookmarksSheet = true }, modifier = Modifier.size(34.dp)) {
-                    Icon(Icons.Rounded.History, contentDescription = "Bookmarks & History")
+                item {
+                    FilterChip(
+                        selected = activeTab.desktopMode,
+                        onClick = {
+                            val nextDesktop = !activeTab.desktopMode
+                            activeTab.desktopMode = nextDesktop
+                            webViews[activeTab.id]?.let { wv ->
+                                wv.settings.userAgentString = if (nextDesktop) DESKTOP_USER_AGENT else null
+                                activeTab.cachedUserAgent = runCatching { wv.settings.userAgentString.orEmpty() }.getOrDefault("")
+                                if (activeTab.url.isNotBlank()) wv.reload()
+                            }
+                        },
+                        label = { Text("Desktop") },
+                        leadingIcon = { Icon(Icons.Rounded.DesktopWindows, null, Modifier.size(16.dp)) }
+                    )
                 }
-                IconButton(onClick = { webViews[activeTab.id]?.goForward() }, modifier = Modifier.size(34.dp)) {
-                    Icon(Icons.AutoMirrored.Rounded.ArrowForward, contentDescription = "Forward")
+                item {
+                    IconButton(
+                        onClick = {
+                            val curUrl = activeTab.url.ifBlank { addressInput.trim() }
+                            if (curUrl.isBlank()) return@IconButton
+                            val existing = bookmarks.firstOrNull { it.url == curUrl }
+                            if (existing != null) onDeleteBookmark(existing.id)
+                            else onAddBookmark(activeTab.title, curUrl)
+                        },
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        val curUrl = activeTab.url.ifBlank { addressInput.trim() }
+                        val isBookmarked = curUrl.isNotBlank() && bookmarks.any { it.url == curUrl }
+                        Icon(
+                            if (isBookmarked) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
+                            contentDescription = "Bookmark"
+                        )
+                    }
+                }
+                item {
+                    IconButton(onClick = { showBookmarksSheet = true }, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Rounded.History, contentDescription = "Bookmarks & History")
+                    }
+                }
+                item {
+                    IconButton(onClick = { webViews[activeTab.id]?.goForward() }, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.AutoMirrored.Rounded.ArrowForward, contentDescription = "Forward")
+                    }
                 }
             }
 
@@ -643,6 +850,15 @@ fun BrowserScreen(
     }
 
     if (isVisible && showSniffedSheet) {
+        val visibleLinks = sniffedLinks.filter { link ->
+            val ext = link.fileName.substringAfterLast('.', "").lowercase()
+            when (sniffFilter) {
+                "VIDEO" -> ext in setOf("mp4", "mkv", "webm", "avi", "mov", "flv", "m3u8", "ts") || link.mimeType?.startsWith("video/") == true
+                "AUDIO" -> ext in setOf("mp3", "m4a", "flac", "wav", "ogg", "aac", "opus") || link.mimeType?.startsWith("audio/") == true
+                "FILES" -> ext in setOf("zip", "rar", "7z", "tar", "gz", "xz", "iso", "apk", "pdf", "exe", "dmg", "deb", "msi")
+                else -> true
+            }
+        }
         ModalBottomSheet(onDismissRequest = { showSniffedSheet = false }) {
             Column(
                 modifier = Modifier
@@ -655,8 +871,27 @@ fun BrowserScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Grabbed Links (${sniffedLinks.size})", style = MaterialTheme.typography.titleLarge)
-                    TextButton(onClick = { sniffedLinks.clear() }) { Text("Clear") }
+                    Text("Grabbed Links (${visibleLinks.size})", style = MaterialTheme.typography.titleLarge)
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (visibleLinks.size > 1) {
+                            TextButton(onClick = {
+                                visibleLinks.forEach { link ->
+                                    onGrabLink(link.url, link.headers, link.fileName)
+                                }
+                                showSniffedSheet = false
+                            }) { Text("Grab All") }
+                        }
+                        TextButton(onClick = { sniffedLinks.clear() }) { Text("Clear") }
+                    }
+                }
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(listOf("ALL" to "All", "VIDEO" to "Video", "AUDIO" to "Audio", "FILES" to "Files")) { (key, label) ->
+                        FilterChip(
+                            selected = sniffFilter == key,
+                            onClick = { sniffFilter = key },
+                            label = { Text(label) }
+                        )
+                    }
                 }
                 Text(
                     "MirrorPull automatically checks if a grabbed link matches an existing download by size, name & byte-probe fingerprint.",
@@ -667,7 +902,7 @@ fun BrowserScreen(
                     modifier = Modifier.height(300.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(sniffedLinks, key = { it.url }) { link ->
+                    items(visibleLinks, key = { it.url }) { link ->
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = MaterialTheme.colorScheme.surfaceVariant,
@@ -684,15 +919,30 @@ fun BrowserScreen(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
+                                    val host = runCatching { Uri.parse(link.url).host.orEmpty() }.getOrDefault("")
                                     Text(
-                                        "${if (link.contentLength > 0) Formatters.bytes(link.contentLength) + " • " else ""}${link.url}",
+                                        buildString {
+                                            if (link.contentLength > 0) append("${Formatters.bytes(link.contentLength)} • ")
+                                            if (host.isNotBlank()) append("$host • ")
+                                            append(link.url)
+                                        },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
-                                Spacer(Modifier.width(8.dp))
+                                IconButton(
+                                    onClick = {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        cm.setPrimaryClip(ClipData.newPlainText("url", link.url))
+                                        Toast.makeText(context, "Link copied", Toast.LENGTH_SHORT).show()
+                                    },
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy URL", modifier = Modifier.size(16.dp))
+                                }
+                                Spacer(Modifier.width(4.dp))
                                 Button(onClick = {
                                     onGrabLink(link.url, link.headers, link.fileName)
                                     showSniffedSheet = false
@@ -737,7 +987,7 @@ fun BrowserScreen(
                                         showBookmarksSheet = false
                                         navigateTo(bm.url, activeTab)
                                     }
-                                    .padding(vertical = 8.dp),
+                                    .padding(vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Icon(Icons.Rounded.Bookmark, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
@@ -745,6 +995,17 @@ fun BrowserScreen(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(bm.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     Text(bm.url, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                IconButton(
+                                    onClick = { onDeleteBookmark(bm.id) },
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.DeleteOutline,
+                                        contentDescription = "Delete bookmark",
+                                        modifier = Modifier.size(18.dp),
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
                                 }
                             }
                         }

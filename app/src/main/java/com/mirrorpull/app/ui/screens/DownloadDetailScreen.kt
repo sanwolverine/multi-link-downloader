@@ -29,6 +29,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -78,14 +79,19 @@ import kotlinx.coroutines.launch
 @Composable
 fun DownloadDetailScreen(
     task: DownloadTaskSnapshot,
+    speedHistory: List<Long>,
     onBack: () -> Unit,
     onPause: () -> Unit,
     onStopAndKeep: () -> Unit,
     onResume: () -> Unit,
     onDelete: (deleteFile: Boolean) -> Unit,
     onOpenFile: () -> Unit,
+    onShareFile: () -> Unit,
+    onShareViaWifi: () -> Unit,
     onExportMetalink: () -> Unit,
     onAddMirror: suspend (url: String) -> String,
+    onPauseMirror: (Long) -> Unit,
+    onResumeMirror: (Long) -> Unit,
     onRemoveMirror: (Long) -> Unit,
     onRefreshMirrorInBrowser: (MirrorSource) -> Unit,
     onVerifyChecksum: suspend (HashAlgorithm, String?) -> Unit,
@@ -182,6 +188,14 @@ fun DownloadDetailScreen(
                             VerificationChip(task.verificationStatus)
                         }
 
+                        if (task.status == DownloadStatus.DOWNLOADING && speedHistory.size >= 2) {
+                            com.mirrorpull.app.ui.components.SpeedSparkline(
+                                samples = speedHistory,
+                                color = MaterialTheme.colorScheme.primary,
+                                height = 46.dp
+                            )
+                        }
+
                         if (task.chunks.isNotEmpty()) {
                             ChunkGridMap(chunks = task.chunks, mirrors = task.mirrors)
                             Text(
@@ -228,6 +242,21 @@ fun DownloadDetailScreen(
                             }
                         }
 
+                        if (task.status == DownloadStatus.COMPLETED) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                OutlinedButton(onClick = onShareFile, modifier = Modifier.weight(1f)) {
+                                    Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Share File")
+                                }
+                                OutlinedButton(onClick = onShareViaWifi, modifier = Modifier.weight(1f)) {
+                                    Icon(androidx.compose.material.icons.Icons.Rounded.Wifi, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Send Wi-Fi")
+                                }
+                            }
+                        }
+
                         mirrorResultText?.let { msg ->
                             Text(
                                 text = msg,
@@ -247,10 +276,15 @@ fun DownloadDetailScreen(
                 )
             }
 
+            val maxMirrorBytes = task.mirrors.maxOfOrNull { it.bytesDownloaded }?.coerceAtLeast(1L) ?: 1L
             items(task.mirrors, key = { it.id }) { mirror ->
                 MirrorSourceCard(
                     mirror = mirror,
+                    contributionFraction = (mirror.bytesDownloaded.toFloat() / maxMirrorBytes.toFloat()).coerceIn(0f, 1f),
                     canRemove = task.mirrors.size > 1,
+                    onCopyUrl = { clipboard.setText(AnnotatedString(mirror.url)) },
+                    onPause = { onPauseMirror(mirror.id) },
+                    onResume = { onResumeMirror(mirror.id) },
                     onRefresh = { onRefreshMirrorInBrowser(mirror) },
                     onRemove = { onRemoveMirror(mirror.id) }
                 )
@@ -408,7 +442,11 @@ fun DownloadDetailScreen(
 @Composable
 private fun MirrorSourceCard(
     mirror: MirrorSource,
+    contributionFraction: Float,
     canRemove: Boolean,
+    onCopyUrl: () -> Unit,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
     onRefresh: () -> Unit,
     onRemove: () -> Unit
 ) {
@@ -446,8 +484,28 @@ private fun MirrorSourceCard(
                 }
                 StatusPill(mirror.status.name, statusColor)
             }
+            if (mirror.bytesDownloaded > 0L) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(5.dp)
+                        .clip(RoundedCornerShape(99.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(contributionFraction.coerceIn(0.03f, 1f))
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(99.dp))
+                            .background(dotColor)
+                    )
+                }
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 LatencyBadge(mirror.host, mirror.latencyMs)
+                if (mirror.activeConnections > 0) {
+                    StatusPill("${mirror.activeConnections} conn", dotColor)
+                }
             }
             Text(
                 mirror.url,
@@ -459,14 +517,34 @@ private fun MirrorSourceCard(
             if (!mirror.lastError.isNullOrBlank()) {
                 Text(mirror.lastError, style = MaterialTheme.typography.bodySmall, color = Color(0xFFEF4444))
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (mirror.status == MirrorStatus.ACTIVE || mirror.status == MirrorStatus.IDLE) {
+                    TextButton(onClick = onPause) {
+                        Icon(Icons.Rounded.Pause, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Pause")
+                    }
+                } else if (mirror.status == MirrorStatus.PAUSED) {
+                    TextButton(onClick = onResume) {
+                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Resume")
+                    }
+                }
                 if (mirror.status == MirrorStatus.EXPIRED || mirror.status == MirrorStatus.FAILED) {
                     OutlinedButton(onClick = onRefresh) {
                         Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Refresh in Browser")
+                        Text("Refresh")
                     }
                 }
+                IconButton(onClick = onCopyUrl, modifier = Modifier.size(34.dp)) {
+                    Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy mirror URL", modifier = Modifier.size(16.dp))
+                }
+                Spacer(Modifier.weight(1f))
                 if (canRemove) {
                     TextButton(onClick = onRemove) {
                         Text("Remove", color = Color(0xFFEF4444))

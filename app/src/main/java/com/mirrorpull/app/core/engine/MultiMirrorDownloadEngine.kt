@@ -346,10 +346,26 @@ class MultiMirrorDownloadEngine(
             runCatching { raf.setLength(totalBytes) }
         }
         val channel: FileChannel = raf.channel
-        val totalSemaphore = Semaphore(settings.maxTotalConnectionsPerFile.coerceAtLeast(1))
+        val activePermits = AtomicInteger(0)
         val activeJobs = ConcurrentHashMap<Long, Job>()
         val jobIdCounter = AtomicLong(0L)
         val allFinished = AtomicBoolean(false)
+
+        suspend fun acquireDynamicPermit() {
+            while (!pausedOrCancelled.get() && !allFinished.get()) {
+                val limit = settingsProvider().maxTotalConnectionsPerFile.coerceAtLeast(1)
+                val cur = activePermits.get()
+                if (cur < limit) {
+                    if (activePermits.compareAndSet(cur, cur + 1)) return
+                } else {
+                    delay(80L)
+                }
+            }
+            throw CancellationException("Download stopped")
+        }
+        fun releaseDynamicPermit() {
+            activePermits.updateAndGet { (it - 1).coerceAtLeast(0) }
+        }
 
         suspend fun applyRateLimit(bytesJustRead: Int) {
             val limitKbps = settingsProvider().globalSpeedLimitKbps
@@ -406,6 +422,8 @@ class MultiMirrorDownloadEngine(
                 bad.bytesDownloaded.set(0L)
                 chunksList.forEach { chunk ->
                     if (chunk.mirrorId == bad.source.id) {
+                        chunk.activeJob?.cancel()
+                        chunk.activeJob = null
                         chunk.downloadedBytes = 0L
                         chunk.mirrorId = null
                         chunk.status = ChunkStatus.PENDING
@@ -416,8 +434,9 @@ class MultiMirrorDownloadEngine(
         }
 
         /**
-         * Claims the next pending chunk, or splits the remaining tail of the largest
-         * active chunk if dynamic work stealing is enabled (eliminates slow 99% tails).
+         * Claims the next pending chunk, or splits the remaining tail of the chunk with the
+         * longest estimated completion time (remaining / mirror speed) so fast mirrors immediately
+         * rescue slower mirrors instead of splitting another fast mirror.
          */
         suspend fun claimNextChunk(mirror: MutableMirror): MutableChunk? = mutex.withLock {
             chunksList.firstOrNull {
@@ -435,8 +454,13 @@ class MultiMirrorDownloadEngine(
 
             val candidate = chunksList
                 .filter { it.status == ChunkStatus.DOWNLOADING }
-                .maxByOrNull { (it.endByte - (it.startByte + it.downloadedBytes)) + 1L }
-                ?: return@withLock null
+                .maxByOrNull { c ->
+                    val rem = ((c.endByte - (c.startByte + c.downloadedBytes)) + 1L).coerceAtLeast(0L)
+                    if (rem < MIN_SPLIT_REMAINING_BYTES) return@maxByOrNull -1.0
+                    val ownerSpeed = c.mirrorId?.let { mirrorsMap[it]?.speedBps } ?: 0L
+                    val effectiveSpeed = ownerSpeed.coerceAtLeast(32L * 1024L).toDouble()
+                    rem.toDouble() / effectiveSpeed
+                } ?: return@withLock null
 
             val curPos = candidate.startByte + candidate.downloadedBytes
             val remaining = (candidate.endByte - curPos) + 1L
@@ -486,7 +510,7 @@ class MultiMirrorDownloadEngine(
 
                         var acquired = false
                         try {
-                            totalSemaphore.acquire()
+                            acquireDynamicPermit()
                             acquired = true
                             val startReq = chunk.startByte + chunk.downloadedBytes
                             if (startReq > chunk.endByte) {
@@ -686,7 +710,7 @@ class MultiMirrorDownloadEngine(
                             delay((300L * errors).coerceAtMost(5000L))
                         } finally {
                             chunk.activeJob = null
-                            if (acquired) totalSemaphore.release()
+                            if (acquired) releaseDynamicPermit()
                         }
                     }
                 } finally {
