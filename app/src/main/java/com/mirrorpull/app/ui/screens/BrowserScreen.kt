@@ -5,7 +5,6 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
-import android.os.Message
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -41,7 +40,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.Close
@@ -92,7 +90,6 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
-import com.mirrorpull.app.core.browser.BrowserBlocker
 import com.mirrorpull.app.core.engine.HttpHeaderUtils
 import com.mirrorpull.app.core.model.AppSettings
 import com.mirrorpull.app.core.model.SniffedLink
@@ -109,13 +106,6 @@ private const val DESKTOP_USER_AGENT =
 private const val PRIVATE_PROFILE_NAME = "mirrorpull_private"
 private const val BG_TAB_IDLE_UNLOAD_MS = 5L * 60L * 1000L // 5 min idle releases background WebView
 
-private data class BlockedNavEvent(
-    val url: String,
-    val host: String,
-    val reason: String,
-    val timestamp: Long = System.currentTimeMillis()
-)
-
 private class BrowserTab(
     val id: Int,
     val isPrivate: Boolean = false,
@@ -128,12 +118,24 @@ private class BrowserTab(
     var isLoading by mutableStateOf(false)
     var canGoBack by mutableStateOf(false)
     var desktopMode by mutableStateOf(false)
-    var blockedCount by mutableIntStateOf(0)
     var lastActiveMs: Long = System.currentTimeMillis()
     var savedBundle: Bundle? = null
     @Volatile var cachedUrl: String = initialUrl
     @Volatile var cachedUserAgent: String = ""
 }
+
+private val AD_HOST_BLOCKLIST = setOf(
+    "doubleclick.net",
+    "googlesyndication.com",
+    "googleadservices.com",
+    "adservice.google.com",
+    "popads.net",
+    "popcash.net",
+    "propellerads.com",
+    "adnxs.com",
+    "taboola.com",
+    "outbrain.com"
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -165,16 +167,7 @@ fun BrowserScreen(
     val activeTab = tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
 
     var addressInput by remember { mutableStateOf(activeTab.url) }
-    var adBlockOn by remember(settings.browserAdBlockEnabled) { mutableStateOf(settings.browserAdBlockEnabled) }
-    var blockPopupsOn by remember(settings.browserBlockPopups) { mutableStateOf(settings.browserBlockPopups) }
-    var blockRedirectsOn by remember(settings.browserBlockRedirects) { mutableStateOf(settings.browserBlockRedirects) }
-    val allowlistedHosts = remember { mutableStateListOf<String>() }
-    val blockedEvents = remember { mutableStateListOf<BlockedNavEvent>() }
-    var showBlockedSheet by remember { mutableStateOf(false) }
-
-    val customBlockedDomains = remember(settings.browserCustomBlockedDomains) {
-        BrowserBlocker.parseDomainList(settings.browserCustomBlockedDomains)
-    }
+    var adBlockOn by remember { mutableStateOf(settings.browserAdBlockEnabled) }
 
     val sniffedLinks = remember { mutableStateListOf<SniffedLink>() }
     var showSniffedSheet by remember { mutableStateOf(false) }
@@ -246,22 +239,9 @@ fun BrowserScreen(
             useMultiProfile = tab.isPrivate && supportsMultiProfile,
             desktopMode = tab.desktopMode,
             adBlockEnabled = { adBlockOn },
-            blockPopupsEnabled = { blockPopupsOn },
-            blockRedirectsEnabled = { blockRedirectsOn },
-            customBlockedDomains = { customBlockedDomains },
-            allowlistedHosts = { allowlistedHosts.toSet() },
             sniffMedia = { settings.browserSniffMedia },
             currentPageUrl = { tab.cachedUrl },
             currentUserAgent = { tab.cachedUserAgent.ifBlank { null } },
-            onBlockedEvent = { url, host, reason ->
-                scope.launch {
-                    tab.blockedCount++
-                    if (blockedEvents.none { it.url == url && it.reason == reason }) {
-                        blockedEvents.add(0, BlockedNavEvent(url = url, host = host, reason = reason))
-                        if (blockedEvents.size > 40) blockedEvents.removeAt(blockedEvents.lastIndex)
-                    }
-                }
-            },
             onPageStarted = { url ->
                 tab.isLoading = true
                 tab.url = url
@@ -560,97 +540,55 @@ fun BrowserScreen(
             }
 
             // Quick utility row
-            LazyRow(
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 2.dp),
-                contentPadding = PaddingValues(horizontal = 12.dp),
+                    .padding(horizontal = 12.dp, vertical = 2.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                item {
-                    FilterChip(
-                        selected = adBlockOn,
-                        onClick = { adBlockOn = !adBlockOn },
-                        label = { Text("AdBlock") },
-                        leadingIcon = { Icon(Icons.Rounded.Shield, null, Modifier.size(16.dp)) }
-                    )
-                }
-                item {
-                    FilterChip(
-                        selected = blockPopupsOn,
-                        onClick = { blockPopupsOn = !blockPopupsOn },
-                        label = { Text("Popups") },
-                        leadingIcon = { Icon(Icons.Rounded.Block, null, Modifier.size(16.dp)) }
-                    )
-                }
-                item {
-                    FilterChip(
-                        selected = blockRedirectsOn,
-                        onClick = { blockRedirectsOn = !blockRedirectsOn },
-                        label = { Text("Redirects") },
-                        leadingIcon = { Icon(Icons.Rounded.Shield, null, Modifier.size(16.dp)) }
-                    )
-                }
-                if (blockedEvents.isNotEmpty()) {
-                    item {
-                        FilterChip(
-                            selected = true,
-                            onClick = { showBlockedSheet = true },
-                            label = { Text("Blocked: ${activeTab.blockedCount.coerceAtLeast(blockedEvents.size)}") },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = MaterialTheme.colorScheme.errorContainer,
-                                selectedLabelColor = MaterialTheme.colorScheme.onErrorContainer,
-                                selectedLeadingIconColor = MaterialTheme.colorScheme.onErrorContainer
-                            ),
-                            leadingIcon = { Icon(Icons.Rounded.Block, null, Modifier.size(16.dp)) }
-                        )
-                    }
-                }
-                item {
-                    FilterChip(
-                        selected = activeTab.desktopMode,
-                        onClick = {
-                            val nextDesktop = !activeTab.desktopMode
-                            activeTab.desktopMode = nextDesktop
-                            webViews[activeTab.id]?.let { wv ->
-                                wv.settings.userAgentString = if (nextDesktop) DESKTOP_USER_AGENT else null
-                                activeTab.cachedUserAgent = runCatching { wv.settings.userAgentString.orEmpty() }.getOrDefault("")
-                                if (activeTab.url.isNotBlank()) wv.reload()
-                            }
-                        },
-                        label = { Text("Desktop") },
-                        leadingIcon = { Icon(Icons.Rounded.DesktopWindows, null, Modifier.size(16.dp)) }
-                    )
-                }
-                item {
-                    IconButton(
-                        onClick = {
-                            val curUrl = activeTab.url.ifBlank { addressInput.trim() }
-                            if (curUrl.isBlank()) return@IconButton
-                            val existing = bookmarks.firstOrNull { it.url == curUrl }
-                            if (existing != null) onDeleteBookmark(existing.id)
-                            else onAddBookmark(activeTab.title, curUrl)
-                        },
-                        modifier = Modifier.size(34.dp)
-                    ) {
+                FilterChip(
+                    selected = adBlockOn,
+                    onClick = { adBlockOn = !adBlockOn },
+                    label = { Text("AdBlock") },
+                    leadingIcon = { Icon(Icons.Rounded.Shield, null, Modifier.size(16.dp)) }
+                )
+                FilterChip(
+                    selected = activeTab.desktopMode,
+                    onClick = {
+                        val nextDesktop = !activeTab.desktopMode
+                        activeTab.desktopMode = nextDesktop
+                        webViews[activeTab.id]?.let { wv ->
+                            wv.settings.userAgentString = if (nextDesktop) DESKTOP_USER_AGENT else null
+                            activeTab.cachedUserAgent = runCatching { wv.settings.userAgentString.orEmpty() }.getOrDefault("")
+                            if (activeTab.url.isNotBlank()) wv.reload()
+                        }
+                    },
+                    label = { Text("Desktop") },
+                    leadingIcon = { Icon(Icons.Rounded.DesktopWindows, null, Modifier.size(16.dp)) }
+                )
+                IconButton(
+                    onClick = {
                         val curUrl = activeTab.url.ifBlank { addressInput.trim() }
-                        val isBookmarked = curUrl.isNotBlank() && bookmarks.any { it.url == curUrl }
-                        Icon(
-                            if (isBookmarked) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
-                            contentDescription = "Bookmark"
-                        )
-                    }
+                        if (curUrl.isBlank()) return@IconButton
+                        val existing = bookmarks.firstOrNull { it.url == curUrl }
+                        if (existing != null) onDeleteBookmark(existing.id)
+                        else onAddBookmark(activeTab.title, curUrl)
+                    },
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    val curUrl = activeTab.url.ifBlank { addressInput.trim() }
+                    val isBookmarked = curUrl.isNotBlank() && bookmarks.any { it.url == curUrl }
+                    Icon(
+                        if (isBookmarked) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
+                        contentDescription = "Bookmark"
+                    )
                 }
-                item {
-                    IconButton(onClick = { showBookmarksSheet = true }, modifier = Modifier.size(34.dp)) {
-                        Icon(Icons.Rounded.History, contentDescription = "Bookmarks & History")
-                    }
+                IconButton(onClick = { showBookmarksSheet = true }, modifier = Modifier.size(34.dp)) {
+                    Icon(Icons.Rounded.History, contentDescription = "Bookmarks & History")
                 }
-                item {
-                    IconButton(onClick = { webViews[activeTab.id]?.goForward() }, modifier = Modifier.size(34.dp)) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowForward, contentDescription = "Forward")
-                    }
+                IconButton(onClick = { webViews[activeTab.id]?.goForward() }, modifier = Modifier.size(34.dp)) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowForward, contentDescription = "Forward")
                 }
             }
 
@@ -840,91 +778,6 @@ fun BrowserScreen(
             }
         }
     }
-
-    if (isVisible && showBlockedSheet) {
-        ModalBottomSheet(onDismissRequest = { showBlockedSheet = false }) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("Blocked Popups & Redirects (${blockedEvents.size})", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    TextButton(onClick = {
-                        blockedEvents.clear()
-                        activeTab.blockedCount = 0
-                        showBlockedSheet = false
-                    }) { Text("Clear") }
-                }
-                Text(
-                    "Unnecessary redirects, popunders, and ad domains stopped on this session. Tap Allow Once if a legitimate download host was blocked.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                LazyColumn(
-                    modifier = Modifier.height(300.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    items(blockedEvents, key = { "${it.timestamp}-${it.url}-${it.reason}" }) { ev ->
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = MaterialTheme.colorScheme.surfaceVariant,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(12.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        ev.host.ifBlank { "Blocked navigation" },
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        ev.reason,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.error,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    if (ev.url.isNotBlank()) {
-                                        Text(
-                                            ev.url,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                }
-                                if (ev.url.startsWith("http://") || ev.url.startsWith("https://")) {
-                                    Spacer(Modifier.width(8.dp))
-                                    TextButton(onClick = {
-                                        val hostToAllow = BrowserBlocker.normalizeHost(ev.host)
-                                        if (hostToAllow.isNotBlank() && hostToAllow !in allowlistedHosts) {
-                                            allowlistedHosts.add(hostToAllow)
-                                        }
-                                        showBlockedSheet = false
-                                        navigateTo(ev.url, activeTab)
-                                    }) {
-                                        Text("Allow Once")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Spacer(Modifier.height(16.dp))
-            }
-        }
-    }
 }
 
 @Composable
@@ -995,14 +848,9 @@ private fun createBrowserWebView(
     useMultiProfile: Boolean,
     desktopMode: Boolean,
     adBlockEnabled: () -> Boolean,
-    blockPopupsEnabled: () -> Boolean,
-    blockRedirectsEnabled: () -> Boolean,
-    customBlockedDomains: () -> Set<String>,
-    allowlistedHosts: () -> Set<String>,
     sniffMedia: () -> Boolean,
     currentPageUrl: () -> String,
     currentUserAgent: () -> String?,
-    onBlockedEvent: (url: String, host: String, reason: String) -> Unit,
     onPageStarted: (String) -> Unit,
     onPageFinished: (String, String) -> Unit,
     onProgressChanged: (Int) -> Unit,
@@ -1029,8 +877,6 @@ private fun createBrowserWebView(
             useWideViewPort = true
             loadWithOverviewMode = true
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-            javaScriptCanOpenWindowsAutomatically = false
-            setSupportMultipleWindows(true)
             if (isPrivate) {
                 cacheMode = WebSettings.LOAD_NO_CACHE
             }
@@ -1049,68 +895,16 @@ private fun createBrowserWebView(
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                 onProgressChanged(newProgress)
             }
-
-            override fun onCreateWindow(
-                view: WebView?,
-                isDialog: Boolean,
-                isUserGesture: Boolean,
-                resultMsg: Message?
-            ): Boolean {
-                val popupUrl = runCatching { view?.hitTestResult?.extra }.getOrNull().orEmpty()
-                val popupHost = BrowserBlocker.extractHost(popupUrl).ifBlank { "popup window" }
-                if (blockPopupsEnabled()) {
-                    onBlockedEvent(
-                        popupUrl.ifBlank { currentPageUrl() },
-                        popupHost,
-                        if (isDialog) "Blocked popup dialog" else "Blocked popup tab"
-                    )
-                    return false
-                }
-                // Even when popup blocking is toggled off, reject unrequested popunders
-                if (!isUserGesture) {
-                    onBlockedEvent(
-                        popupUrl.ifBlank { currentPageUrl() },
-                        popupHost,
-                        "Blocked background popunder"
-                    )
-                    return false
-                }
-                return false
-            }
         }
 
         webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                val targetUrl = request?.url?.toString() ?: return false
-                val decision = BrowserBlocker.evaluateNavigation(
-                    targetUrl = targetUrl,
-                    currentPageUrl = currentPageUrl(),
-                    hasUserGesture = request.hasGesture(),
-                    adBlockEnabled = adBlockEnabled(),
-                    blockRedirects = blockRedirectsEnabled(),
-                    customBlockedDomains = customBlockedDomains(),
-                    allowlistedHosts = allowlistedHosts()
-                )
-                if (decision.isBlocked) {
-                    onBlockedEvent(targetUrl, decision.targetHost.ifBlank { targetUrl }, decision.reason)
-                    return true
-                }
-                return false
-            }
-
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 if (url != null) onPageStarted(url)
-                if (blockPopupsEnabled()) {
-                    view?.evaluateJavascript(BrowserBlocker.ANTI_POPUP_JS, null)
-                }
                 onHistoryChanged(view?.canGoBack() == true)
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 if (url != null) onPageFinished(url, view?.title.orEmpty())
-                if (blockPopupsEnabled()) {
-                    view?.evaluateJavascript(BrowserBlocker.ANTI_POPUP_JS, null)
-                }
                 onHistoryChanged(view?.canGoBack() == true)
             }
 
@@ -1122,10 +916,7 @@ private fun createBrowserWebView(
             override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                 val url = request?.url?.toString() ?: return null
                 val host = request.url.host?.lowercase().orEmpty()
-                if (adBlockEnabled() && BrowserBlocker.isBlockedHost(host, customBlockedDomains(), allowlistedHosts())) {
-                    if (request.isForMainFrame) {
-                        onBlockedEvent(url, host, "Blocked ad/popup domain: $host")
-                    }
+                if (adBlockEnabled() && AD_HOST_BLOCKLIST.any { host == it || host.endsWith(".$it") }) {
                     return WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
                 }
                 if (sniffMedia() && HttpHeaderUtils.isLikelyDownloadUrl(url, request.requestHeaders["Accept"])) {

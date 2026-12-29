@@ -369,36 +369,8 @@ fun SettingsScreen(
                 SettingsSection("Built-in Browser & Grabber") {
                     SwitchRow(
                         title = "Ad & popup host blocker",
-                        subtitle = "Blocks 120+ known ad, popunder, shortener & tracker domains",
                         checked = settings.browserAdBlockEnabled,
                         onCheckedChange = { v -> onUpdate { it.copy(browserAdBlockEnabled = v) } }
-                    )
-                    SwitchRow(
-                        title = "Block popups & overlays",
-                        subtitle = "Blocks popup tabs/dialogs, window.open spam & invisible click traps",
-                        checked = settings.browserBlockPopups,
-                        onCheckedChange = { v -> onUpdate { it.copy(browserBlockPopups = v) } }
-                    )
-                    SwitchRow(
-                        title = "Block auto-redirects (cross-domain)",
-                        subtitle = "Stops download pages from hijacking you to external domains",
-                        checked = settings.browserBlockRedirects,
-                        onCheckedChange = { v -> onUpdate { it.copy(browserBlockRedirects = v) } }
-                    )
-                    var customBlocked by remember(settings.browserCustomBlockedDomains) {
-                        mutableStateOf(settings.browserCustomBlockedDomains)
-                    }
-                    OutlinedTextField(
-                        value = customBlocked,
-                        onValueChange = { raw ->
-                            customBlocked = raw
-                            onUpdate { s -> s.copy(browserCustomBlockedDomains = raw) }
-                        },
-                        label = { Text("Custom blocked domains") },
-                        placeholder = { Text("e.g. spam.com, redirect.net") },
-                        supportingText = { Text("Comma or newline separated domains") },
-                        maxLines = 3,
-                        modifier = Modifier.fillMaxWidth()
                     )
                     SwitchRow(
                         title = "Desktop mode by default",

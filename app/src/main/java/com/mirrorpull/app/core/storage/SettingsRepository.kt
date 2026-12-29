@@ -79,9 +79,6 @@ class SettingsRepository(private val context: Context) {
             prefs[KEY_SAVE_RECEIPT] = next.saveChecksumReceipt
 
             prefs[KEY_ADBLOCK] = next.browserAdBlockEnabled
-            prefs[KEY_BLOCK_POPUPS] = next.browserBlockPopups
-            prefs[KEY_BLOCK_REDIRECTS] = next.browserBlockRedirects
-            prefs[KEY_CUSTOM_BLOCKED_DOMAINS] = next.browserCustomBlockedDomains
             prefs[KEY_DESKTOP_MODE] = next.browserDesktopMode
             prefs[KEY_SEARCH_ENGINE] = next.browserSearchEngine
             prefs[KEY_CLEAR_EXIT] = next.browserClearOnExit
@@ -134,9 +131,6 @@ class SettingsRepository(private val context: Context) {
             ?: HashAlgorithm.SHA256,
         saveChecksumReceipt = this[KEY_SAVE_RECEIPT] ?: false,
         browserAdBlockEnabled = this[KEY_ADBLOCK] ?: true,
-        browserBlockPopups = this[KEY_BLOCK_POPUPS] ?: true,
-        browserBlockRedirects = this[KEY_BLOCK_REDIRECTS] ?: true,
-        browserCustomBlockedDomains = this[KEY_CUSTOM_BLOCKED_DOMAINS] ?: "",
         browserDesktopMode = this[KEY_DESKTOP_MODE] ?: false,
         browserSearchEngine = this[KEY_SEARCH_ENGINE] ?: "https://duckduckgo.com/?q=",
         browserClearOnExit = this[KEY_CLEAR_EXIT] ?: false,
@@ -183,9 +177,6 @@ class SettingsRepository(private val context: Context) {
         private val KEY_DEFAULT_HASH = stringPreferencesKey("default_hash")
         private val KEY_SAVE_RECEIPT = booleanPreferencesKey("save_receipt")
         private val KEY_ADBLOCK = booleanPreferencesKey("adblock")
-        private val KEY_BLOCK_POPUPS = booleanPreferencesKey("block_popups")
-        private val KEY_BLOCK_REDIRECTS = booleanPreferencesKey("block_redirects")
-        private val KEY_CUSTOM_BLOCKED_DOMAINS = stringPreferencesKey("custom_blocked_domains")
         private val KEY_DESKTOP_MODE = booleanPreferencesKey("desktop_mode")
         private val KEY_SEARCH_ENGINE = stringPreferencesKey("search_engine")
         private val KEY_CLEAR_EXIT = booleanPreferencesKey("clear_exit")

@@ -290,9 +290,6 @@ data class AppSettings(
 
     // Built-in Browser & Grabber
     val browserAdBlockEnabled: Boolean = true,
-    val browserBlockPopups: Boolean = true,
-    val browserBlockRedirects: Boolean = true,
-    val browserCustomBlockedDomains: String = "",
     val browserDesktopMode: Boolean = false,
     val browserSearchEngine: String = "https://duckduckgo.com/?q=",
     val browserClearOnExit: Boolean = false,
