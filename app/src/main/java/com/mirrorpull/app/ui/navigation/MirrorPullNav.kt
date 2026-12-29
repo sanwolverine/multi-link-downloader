@@ -269,6 +269,7 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
                         DownloadDetailScreen(
                             task = selectedTask,
                             speedHistory = taskSpeedHistories[selectedTask.id].orEmpty(),
+                            dualNetworkStatus = dualNetworkStatus,
                             onBack = { selectedTaskId = null },
                             onPause = { coordinator.pauseTask(selectedTask.id) },
                             onStopAndKeep = { coordinator.stopAndKeepTask(selectedTask.id) },

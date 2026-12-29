@@ -121,7 +121,12 @@ class MultiMirrorDownloadEngineTest {
     fun `quarantines poisoned mirror and finishes cleanly from healthy mirror`() = runTest {
         val goodPayload = Random(77).nextBytes(256 * 1024)
         val badPayload = goodPayload.copyOf().also {
-            for (i in 0 until 64) it[i] = (it[i] xor 0xFF.toByte())
+            var base = 0
+            while (base < it.size) {
+                val end = minOf(base + 64, it.size)
+                for (i in base until end) it[i] = (it[i] xor 0xFF.toByte())
+                base += 64 * 1024
+            }
         }
         val expectedSha = ChecksumVerifier.hashBytes(goodPayload, HashAlgorithm.SHA256)
         val goodServer = createRangeServer(goodPayload)

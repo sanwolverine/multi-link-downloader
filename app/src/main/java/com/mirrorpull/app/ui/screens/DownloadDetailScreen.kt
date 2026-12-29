@@ -80,6 +80,7 @@ import kotlinx.coroutines.launch
 fun DownloadDetailScreen(
     task: DownloadTaskSnapshot,
     speedHistory: List<Long>,
+    dualNetworkStatus: com.mirrorpull.app.core.engine.DualNetworkStatus,
     onBack: () -> Unit,
     onPause: () -> Unit,
     onStopAndKeep: () -> Unit,
@@ -194,6 +195,10 @@ fun DownloadDetailScreen(
                                 color = MaterialTheme.colorScheme.primary,
                                 height = 46.dp
                             )
+                        }
+
+                        if (task.status == DownloadStatus.DOWNLOADING || dualNetworkStatus.bondingRequested) {
+                            com.mirrorpull.app.ui.components.DualNetworkMeter(dualNetworkStatus)
                         }
 
                         if (task.chunks.isNotEmpty()) {

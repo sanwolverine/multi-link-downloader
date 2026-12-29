@@ -357,6 +357,86 @@ fun SpeedSparkline(
     }
 }
 
+/**
+ * Reusable live Wi-Fi + Mobile Data bonded speed meter with per-network totals and split bar.
+ */
+@Composable
+fun DualNetworkMeter(
+    status: com.mirrorpull.app.core.engine.DualNetworkStatus,
+    modifier: Modifier = Modifier
+) {
+    if (!status.bondingRequested) return
+    val wSpeed = status.wifiSpeedBps
+    val cSpeed = status.cellularSpeedBps
+    val sumSpeed = (wSpeed + cSpeed).coerceAtLeast(1L).toFloat()
+    val wFrac = if (wSpeed + cSpeed > 0L) {
+        (wSpeed.toFloat() / sumSpeed).coerceIn(0.05f, 0.95f)
+    } else if (status.wifiBytes + status.cellularBytes > 0L) {
+        (status.wifiBytes.toFloat() / (status.wifiBytes + status.cellularBytes).toFloat()).coerceIn(0.05f, 0.95f)
+    } else 0.5f
+
+    androidx.compose.foundation.layout.Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        androidx.compose.foundation.lazy.LazyRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            item {
+                val wifiLabel = buildString {
+                    append("Wi-Fi ${Formatters.speed(wSpeed)}")
+                    if (status.wifiBytes > 0L) append(" (${Formatters.bytes(status.wifiBytes)})")
+                }
+                StatusPill(
+                    text = wifiLabel,
+                    color = if (status.wifiAvailable) Color(0xFF0EA5E9) else Color(0xFF64748B)
+                )
+            }
+            item {
+                val mobileLabel = buildString {
+                    append("Mobile ${Formatters.speed(cSpeed)}")
+                    if (status.cellularBytes > 0L) append(" (${Formatters.bytes(status.cellularBytes)})")
+                }
+                StatusPill(
+                    text = mobileLabel,
+                    color = if (status.cellularAvailable) Color(0xFF10B981) else Color(0xFF64748B)
+                )
+            }
+        }
+        if (status.isBonded && (wSpeed > 0L || cSpeed > 0L || status.wifiBytes > 0L || status.cellularBytes > 0L)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+            ) {
+                Surface(
+                    color = Color(0xFF0EA5E9),
+                    shape = RoundedCornerShape(topStart = 99.dp, bottomStart = 99.dp),
+                    modifier = Modifier
+                        .weight(wFrac)
+                        .height(6.dp)
+                ) {}
+                Surface(
+                    color = Color(0xFF10B981),
+                    shape = RoundedCornerShape(topEnd = 99.dp, bottomEnd = 99.dp),
+                    modifier = Modifier
+                        .weight((1f - wFrac).coerceAtLeast(0.05f))
+                        .height(6.dp)
+                ) {}
+            }
+        }
+        if (!status.note.isNullOrBlank()) {
+            Text(
+                text = status.note,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
 @Composable
 fun WifiShareDialog(
     serverUrl: String,
