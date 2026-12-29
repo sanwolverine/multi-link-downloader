@@ -162,6 +162,8 @@ fun BrowserScreen(
     bookmarks: List<BrowserBookmarkEntity>,
     history: List<BrowserHistoryEntity>,
     refreshRequest: RefreshMirrorRequest?,
+    requestedBrowserUrl: String? = null,
+    onRequestedBrowserUrlConsumed: () -> Unit = {},
     onCancelRefresh: () -> Unit,
     onRefreshCaptured: (url: String, headers: Map<String, String>) -> Unit,
     onGrabLink: (url: String, headers: Map<String, String>, fileName: String?) -> Unit,
@@ -365,6 +367,14 @@ fun BrowserScreen(
     LaunchedEffect(refreshRequest) {
         if (refreshRequest != null) {
             navigateTo(refreshRequest.oldUrl, activeTab)
+        }
+    }
+
+    LaunchedEffect(requestedBrowserUrl) {
+        val url = requestedBrowserUrl
+        if (!url.isNullOrBlank()) {
+            navigateTo(url, activeTab)
+            onRequestedBrowserUrlConsumed()
         }
     }
 

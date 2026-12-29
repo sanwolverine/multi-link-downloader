@@ -79,6 +79,7 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
     val hostRules by coordinator.hostRules.collectAsState()
     val mirrorPrompt by coordinator.mirrorPrompt.collectAsState()
     val refreshRequest by coordinator.refreshRequest.collectAsState()
+    val linkGrabberState by coordinator.linkGrabberState.collectAsState()
     val pendingUndo by coordinator.pendingUndoDelete.collectAsState()
     val bookmarks by coordinator.browserDao.observeBookmarks().collectAsState(initial = emptyList())
     val history by coordinator.browserDao.observeHistory().collectAsState(initial = emptyList())
@@ -88,6 +89,7 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
     var selectedTaskId by remember { mutableStateOf<Long?>(null) }
     var showAddDialog by remember { mutableStateOf(false) }
     var showWifiShareDialog by remember { mutableStateOf(false) }
+    var requestedBrowserUrl by remember { mutableStateOf<String?>(null) }
 
     var availableUpdate by remember { mutableStateOf<ReleaseUpdateInfo?>(null) }
     var isDownloadingUpdate by remember { mutableStateOf(false) }
@@ -227,6 +229,8 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
                     bookmarks = bookmarks,
                     history = history,
                     refreshRequest = refreshRequest,
+                    requestedBrowserUrl = requestedBrowserUrl,
+                    onRequestedBrowserUrlConsumed = { requestedBrowserUrl = null },
                     onCancelRefresh = { coordinator.cancelMirrorRefresh() },
                     onRefreshCaptured = { url, headers ->
                         coordinator.completeMirrorRefresh(url, headers)
@@ -453,6 +457,9 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
         AddDownloadDialog(
             defaultAlgo = settings.defaultHashAlgorithm,
             onDismiss = { showAddDialog = false },
+            onFetchLinks = { raw ->
+                coordinator.runLinkGrabber(raw)
+            },
             onSubmitUrls = { urls, name, algo, hex ->
                 scope.launch {
                     coordinator.createTaskFromMultipleUrls(urls, name, algo, hex)
@@ -468,6 +475,23 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
             onImportMetalink = { xml ->
                 coordinator.importMetalinkXml(xml)
             }
+        )
+    }
+
+    if (linkGrabberState.isOpen) {
+        com.mirrorpull.app.ui.screens.LinkGrabberSheet(
+            state = linkGrabberState,
+            onToggleSelect = { coordinator.toggleGrabbedSelection(it) },
+            onSelectAll = { coordinator.setAllGrabbedSelected(it) },
+            onDownloadSelected = { coordinator.downloadSelectedGrabbed(mergeAsMirrors = false) },
+            onMergeSelected = { coordinator.downloadSelectedGrabbed(mergeAsMirrors = true) },
+            onOpenInBrowser = { url ->
+                coordinator.closeLinkGrabber()
+                requestedBrowserUrl = url
+                selectedTaskId = null
+                navigateToTab(RootTab.BROWSER)
+            },
+            onDismiss = { coordinator.closeLinkGrabber() }
         )
     }
 

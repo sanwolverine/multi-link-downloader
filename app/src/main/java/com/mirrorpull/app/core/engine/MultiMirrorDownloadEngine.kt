@@ -391,29 +391,36 @@ class MultiMirrorDownloadEngine(
             sample: ByteArray
         ): Boolean {
             if (!settingsProvider().boundaryOverlapCheckEnabled) return true
-            val peer = mirrorsMap.values.firstOrNull {
+            val peers = mirrorsMap.values.filter {
                 it.source.id != suspect.source.id &&
                     it.source.status != MirrorStatus.QUARANTINED &&
                     it.source.status != MirrorStatus.EXPIRED &&
                     it.source.status != MirrorStatus.FAILED &&
                     it.source.status != MirrorStatus.NO_RANGE &&
                     it.source.acceptsRanges
-            } ?: return true
+            }.take(2)
+            if (peers.isEmpty()) return true
 
-            return try {
-                val peerReq = buildRequest(peer.source.url, peer.source.headers, settingsProvider().enforceIdentityEncoding)
-                    .header("Range", "bytes=$offset-${offset + sample.size - 1}")
-                    .get()
-                    .build()
-                client.newCall(peerReq).execute().use { resp ->
-                    if (resp.code != 206) return@use true
-                    val peerBytes = resp.body?.bytes() ?: return@use true
-                    if (peerBytes.size != sample.size) return@use true
-                    peerBytes.contentEquals(sample)
+            var mismatches = 0
+            for (peer in peers) {
+                val matches = try {
+                    val peerReq = buildRequest(peer.source.url, peer.source.headers, settingsProvider().enforceIdentityEncoding)
+                        .header("Range", "bytes=$offset-${offset + sample.size - 1}")
+                        .get()
+                        .build()
+                    client.newCall(peerReq).execute().use { resp ->
+                        if (resp.code != 206) return@use true
+                        val peerBytes = resp.body?.bytes() ?: return@use true
+                        if (peerBytes.size != sample.size) return@use true
+                        peerBytes.contentEquals(sample)
+                    }
+                } catch (_: Exception) {
+                    true
                 }
-            } catch (_: Exception) {
-                true
+                if (matches) return true
+                mismatches++
             }
+            return mismatches == 0
         }
 
         suspend fun quarantineMirror(bad: MutableMirror, reason: String) {

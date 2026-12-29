@@ -164,11 +164,11 @@ object HttpHeaderUtils {
                 FileCategory.VIDEO
             mime.startsWith("audio/") || ext in setOf("mp3", "flac", "wav", "aac", "ogg", "m4a", "opus") ->
                 FileCategory.AUDIO
+            ext in setOf("apk", "xapk", "apks", "apkm", "aab") || mime.contains("android.package-archive") ->
+                FileCategory.APP
             ext in setOf("zip", "rar", "7z", "tar", "gz", "bz2", "xz", "iso", "img", "dmg") ||
                 mime.contains("zip") || mime.contains("archive") || mime.contains("compressed") || mime.contains("iso") ->
                 FileCategory.ARCHIVE
-            ext in setOf("apk", "xapk", "apks", "apkm", "aab") || mime.contains("android.package-archive") ->
-                FileCategory.APP
             mime.startsWith("image/") || ext in setOf("jpg", "jpeg", "png", "gif", "webp", "svg", "heic") ->
                 FileCategory.IMAGE
             mime.startsWith("text/") || mime.contains("pdf") || mime.contains("document") ||

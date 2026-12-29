@@ -38,6 +38,7 @@ import com.mirrorpull.app.ui.components.StatusPill
 fun AddDownloadDialog(
     defaultAlgo: HashAlgorithm,
     onDismiss: () -> Unit,
+    onFetchLinks: (rawInput: String) -> Unit,
     onSubmitUrls: (urls: List<String>, customFileName: String?, algo: HashAlgorithm?, expectedHex: String?) -> Unit,
     onSubmitBatch: (urls: List<String>) -> Unit,
     onImportMetalink: (xml: String) -> Unit
@@ -47,7 +48,7 @@ fun AddDownloadDialog(
     var fileName by remember { mutableStateOf("") }
     var expectedHash by remember { mutableStateOf("") }
     var selectedAlgo by remember { mutableStateOf(defaultAlgo) }
-    var inputMode by remember { mutableStateOf(0) } // 0 = Mirrors (1 file), 1 = Batch (separate), 2 = Metalink
+    var inputMode by remember { mutableStateOf(0) } // 0 = Smart Grab, 1 = Mirrors, 2 = Batch, 3 = Metalink
     var metalinkXml by remember { mutableStateOf("") }
 
     val clipboardPreview = remember {
@@ -66,9 +67,10 @@ fun AddDownloadDialog(
         title = {
             Text(
                 when (inputMode) {
-                    1 -> "Batch Download"
-                    2 -> "Import Metalink (.meta4)"
-                    else -> "Add Download / Mirrors"
+                    1 -> "Add Mirror URLs"
+                    2 -> "Batch Download"
+                    3 -> "Import Metalink (.meta4)"
+                    else -> "LinkGrabber (Auto-Fetch)"
                 }
             )
         },
@@ -79,25 +81,33 @@ fun AddDownloadDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     FilterChip(
                         selected = inputMode == 0,
                         onClick = { inputMode = 0 },
-                        label = { Text("Mirrors") }
+                        label = { Text("Grab") }
                     )
                     FilterChip(
                         selected = inputMode == 1,
                         onClick = { inputMode = 1 },
-                        label = { Text("Batch") }
+                        label = { Text("Mirrors") }
                     )
                     FilterChip(
                         selected = inputMode == 2,
                         onClick = { inputMode = 2 },
-                        label = { Text("Metalink") }
+                        label = { Text("Batch") }
+                    )
+                    FilterChip(
+                        selected = inputMode == 3,
+                        onClick = { inputMode = 3 },
+                        label = { Text(".meta4") }
                     )
                 }
 
-                if (inputMode == 2) {
+                if (inputMode == 3) {
                     OutlinedTextField(
                         value = metalinkXml,
                         onValueChange = { metalinkXml = it },
@@ -119,10 +129,10 @@ fun AddDownloadDialog(
                         }
                     }
                     Text(
-                        if (inputMode == 1) {
-                            "Each URL starts a separate download. Supports ranges like https://site.com/part[01-05].zip"
-                        } else {
-                            "Paste one link, or multiple mirror links (one per line) for the same file."
+                        when (inputMode) {
+                            0 -> "Paste any link (GitHub release, Archive.org, Pixeldrain, Google Drive, Dropbox, MediaFire, SourceForge, or webpage) — MirrorPull fetches the real download link(s) automatically like JDownloader 2."
+                            2 -> "Each URL starts a separate download. Supports ranges like https://site.com/part[01-05].zip"
+                            else -> "Paste one link, or multiple mirror links (one per line) for the same file."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -130,11 +140,14 @@ fun AddDownloadDialog(
                     OutlinedTextField(
                         value = urlsText,
                         onValueChange = { urlsText = it },
-                        label = { Text("Download URL(s)") },
+                        label = { Text(if (inputMode == 0) "Page or Download URL(s)" else "Download URL(s)") },
                         placeholder = {
                             Text(
-                                if (inputMode == 1) "https://example.com/file[01-05].zip"
-                                else "https://mirror1.example/file.zip\nhttps://mirror2.example/file.zip"
+                                when (inputMode) {
+                                    0 -> "https://github.com/owner/repo/releases\nor any file/page URL"
+                                    2 -> "https://example.com/file[01-05].zip"
+                                    else -> "https://mirror1.example/file.zip\nhttps://mirror2.example/file.zip"
+                                }
                             )
                         },
                         minLines = 3,
@@ -143,11 +156,15 @@ fun AddDownloadDialog(
                     )
                     if (expandedUrls.size > 1) {
                         StatusPill(
-                            text = if (inputMode == 1) "${expandedUrls.size} files ready" else "${expandedUrls.size} mirrors ready",
+                            text = when (inputMode) {
+                                0 -> "${expandedUrls.size} URL(s) to scan"
+                                2 -> "${expandedUrls.size} files ready"
+                                else -> "${expandedUrls.size} mirrors ready"
+                            },
                             color = MaterialTheme.colorScheme.primary
                         )
                     }
-                    if (inputMode == 0) {
+                    if (inputMode == 1) {
                         OutlinedTextField(
                             value = fileName,
                             onValueChange = { fileName = it },
@@ -181,15 +198,15 @@ fun AddDownloadDialog(
             Button(
                 onClick = {
                     when (inputMode) {
-                        2 -> if (metalinkXml.isNotBlank()) {
+                        3 -> if (metalinkXml.isNotBlank()) {
                             onImportMetalink(metalinkXml)
                             onDismiss()
                         }
-                        1 -> if (expandedUrls.isNotEmpty()) {
+                        2 -> if (expandedUrls.isNotEmpty()) {
                             onSubmitBatch(expandedUrls)
                             onDismiss()
                         }
-                        else -> if (expandedUrls.isNotEmpty()) {
+                        1 -> if (expandedUrls.isNotEmpty()) {
                             onSubmitUrls(
                                 expandedUrls,
                                 fileName.trim().ifBlank { null },
@@ -198,14 +215,19 @@ fun AddDownloadDialog(
                             )
                             onDismiss()
                         }
+                        else -> if (urlsText.isNotBlank()) {
+                            onFetchLinks(urlsText)
+                            onDismiss()
+                        }
                     }
                 }
             ) {
                 Text(
                     when (inputMode) {
-                        2 -> "Import"
-                        1 -> "Queue (${expandedUrls.size.coerceAtLeast(1)})"
-                        else -> "Download"
+                        3 -> "Import"
+                        2 -> "Queue (${expandedUrls.size.coerceAtLeast(1)})"
+                        1 -> "Download"
+                        else -> "Fetch Links"
                     }
                 )
             }

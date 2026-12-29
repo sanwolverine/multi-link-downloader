@@ -136,6 +136,90 @@ class DownloadCoordinator(
     private val _pendingUndoDelete = MutableStateFlow<PendingUndoDelete?>(null)
     val pendingUndoDelete: StateFlow<PendingUndoDelete?> = _pendingUndoDelete.asStateFlow()
 
+    data class LinkGrabberState(
+        val isOpen: Boolean = false,
+        val isScanning: Boolean = false,
+        val results: List<com.mirrorpull.app.core.engine.LinkGrabResult> = emptyList(),
+        val selectedUrls: Set<String> = emptySet(),
+        val statusText: String? = null
+    ) {
+        val allFiles: List<com.mirrorpull.app.core.engine.GrabbedFile>
+            get() = results.flatMap { it.files }.distinctBy { it.url }
+    }
+
+    private val _linkGrabberState = MutableStateFlow(LinkGrabberState())
+    val linkGrabberState: StateFlow<LinkGrabberState> = _linkGrabberState.asStateFlow()
+
+    fun runLinkGrabber(rawInput: String, headers: Map<String, String> = emptyMap()) {
+        if (rawInput.isBlank()) return
+        _linkGrabberState.value = LinkGrabberState(
+            isOpen = true,
+            isScanning = true,
+            statusText = "Analyzing link(s) and resolving direct downloads…"
+        )
+        scope.launch {
+            val s = settingsRepository.settings.value
+            val effectiveHeaders = applyDefaultUserAgent(headers, s)
+            val grabber = com.mirrorpull.app.core.engine.LinkGrabber(buildHttpClient())
+            val results = grabber.grabLinks(rawInput, effectiveHeaders, probeSizes = true)
+            val allFiles = results.flatMap { it.files }.distinctBy { it.url }
+            _linkGrabberState.value = LinkGrabberState(
+                isOpen = true,
+                isScanning = false,
+                results = results,
+                selectedUrls = allFiles.map { it.url }.toSet(),
+                statusText = when {
+                    allFiles.isNotEmpty() -> "Found ${allFiles.size} downloadable link(s)"
+                    else -> results.firstNotNullOfOrNull { it.note } ?: "No downloadable links found"
+                }
+            )
+        }
+    }
+
+    fun toggleGrabbedSelection(url: String) {
+        val cur = _linkGrabberState.value
+        val next = if (url in cur.selectedUrls) cur.selectedUrls - url else cur.selectedUrls + url
+        _linkGrabberState.value = cur.copy(selectedUrls = next)
+    }
+
+    fun setAllGrabbedSelected(selectAll: Boolean) {
+        val cur = _linkGrabberState.value
+        val next = if (selectAll) cur.allFiles.map { it.url }.toSet() else emptySet()
+        _linkGrabberState.value = cur.copy(selectedUrls = next)
+    }
+
+    fun closeLinkGrabber() {
+        _linkGrabberState.value = _linkGrabberState.value.copy(isOpen = false)
+    }
+
+    fun downloadSelectedGrabbed(mergeAsMirrors: Boolean = false) {
+        val cur = _linkGrabberState.value
+        val picked = cur.allFiles.filter { it.url in cur.selectedUrls }
+        if (picked.isEmpty()) return
+        _linkGrabberState.value = LinkGrabberState()
+        scope.launch {
+            if (mergeAsMirrors && picked.size >= 2) {
+                createTaskFromMultipleUrls(
+                    urls = picked.map { it.url },
+                    customFileName = picked.first().fileName,
+                    expectedAlgo = picked.firstNotNullOfOrNull { it.expectedAlgo },
+                    expectedHex = picked.firstNotNullOfOrNull { it.expectedHex }
+                )
+            } else {
+                picked.forEach { file ->
+                    submitUrlWithMirrorCheck(
+                        url = file.url,
+                        headers = file.headers,
+                        preferredFileName = file.fileName,
+                        expectedAlgo = file.expectedAlgo,
+                        expectedHex = file.expectedHex,
+                        skipAutoCrawl = true
+                    )
+                }
+            }
+        }
+    }
+
     private val runningHandles = ConcurrentHashMap<Long, MultiMirrorDownloadEngine.RunningTask>()
     private val lastPersistMs = ConcurrentHashMap<Long, Long>()
     private val lastPersistedChunkCount = ConcurrentHashMap<Long, Int>()
@@ -264,12 +348,41 @@ class DownloadCoordinator(
         headers: Map<String, String> = emptyMap(),
         preferredFileName: String? = null,
         expectedAlgo: HashAlgorithm? = null,
-        expectedHex: String? = null
+        expectedHex: String? = null,
+        skipAutoCrawl: Boolean = false
     ) {
         val trimmed = url.trim()
         if (trimmed.isBlank()) return
         val s = settingsRepository.settings.value
         val effectiveHeaders = applyDefaultUserAgent(headers, s)
+
+        // JDownloader 2-style auto-resolution: if a known hoster/release page URL is shared,
+        // resolve real direct download links right away instead of saving an HTML page.
+        if (!skipAutoCrawl && looksLikePageOrHosterUrl(trimmed)) {
+            val grabber = com.mirrorpull.app.core.engine.LinkGrabber(buildHttpClient())
+            val res = grabber.grabSingleUrl(trimmed, effectiveHeaders, probeSizes = true)
+            if (res.files.size == 1) {
+                val f = res.files.first()
+                submitUrlWithMirrorCheck(
+                    url = f.url,
+                    headers = f.headers,
+                    preferredFileName = preferredFileName ?: f.fileName,
+                    expectedAlgo = expectedAlgo ?: f.expectedAlgo,
+                    expectedHex = expectedHex ?: f.expectedHex,
+                    skipAutoCrawl = true
+                )
+                return
+            } else if (res.files.size > 1 || res.requiresBrowser) {
+                _linkGrabberState.value = LinkGrabberState(
+                    isOpen = true,
+                    isScanning = false,
+                    results = listOf(res),
+                    selectedUrls = res.files.map { it.url }.toSet(),
+                    statusText = res.note ?: "Found ${res.files.size} downloadable link(s)"
+                )
+                return
+            }
+        }
 
         val matcher = MirrorMatcher(buildHttpClient())
         val probeResult = runCatching {
@@ -281,7 +394,19 @@ class DownloadCoordinator(
                 computeFingerprint = true
             )
         }.getOrElse { err ->
+            if (!skipAutoCrawl) {
+                runLinkGrabber(trimmed, effectiveHeaders)
+                return
+            }
             _messages.tryEmit("Failed to probe URL: ${err.message}")
+            return
+        }
+
+        // If probing returned an HTML webpage instead of a file, automatically crawl it for download links!
+        val isHtml = probeResult.mimeType?.lowercase()?.contains("text/html") == true ||
+            probeResult.mimeType?.lowercase()?.contains("application/xhtml") == true
+        if (!skipAutoCrawl && isHtml) {
+            runLinkGrabber(probeResult.finalUrl, effectiveHeaders)
             return
         }
 
@@ -315,6 +440,18 @@ class DownloadCoordinator(
         }
 
         createNewTaskFromProbe(finalProbe, expectedAlgo, expectedHex)
+    }
+
+    private fun looksLikePageOrHosterUrl(url: String): Boolean {
+        val lower = url.lowercase()
+        return (lower.contains("github.com/") && (lower.contains("/releases") || lower.contains("/blob/"))) ||
+            (lower.contains("huggingface.co/") && lower.contains("/blob/")) ||
+            lower.contains("dropbox.com/") ||
+            lower.contains("drive.google.com/") ||
+            lower.contains("pixeldrain.com/u/") ||
+            lower.contains("archive.org/details/") ||
+            lower.contains("mediafire.com/file/") ||
+            (lower.contains("sourceforge.net/projects/") && lower.contains("/files/"))
     }
 
     fun dismissMirrorPrompt() {

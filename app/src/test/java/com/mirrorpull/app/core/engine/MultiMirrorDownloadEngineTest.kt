@@ -125,6 +125,7 @@ class MultiMirrorDownloadEngineTest {
         }
         val expectedSha = ChecksumVerifier.hashBytes(goodPayload, HashAlgorithm.SHA256)
         val goodServer = createRangeServer(goodPayload)
+        val goodServer2 = createRangeServer(goodPayload)
         val badServer = createRangeServer(badPayload)
 
         try {
@@ -143,7 +144,8 @@ class MultiMirrorDownloadEngineTest {
             )
             val mirrors = listOf(
                 MirrorSource(id = 1, taskId = 1, url = badServer.url("/f").toString(), host = "bad", maxConnections = 1),
-                MirrorSource(id = 2, taskId = 1, url = goodServer.url("/f").toString(), host = "good", maxConnections = 1)
+                MirrorSource(id = 2, taskId = 1, url = goodServer.url("/f").toString(), host = "good1", maxConnections = 1),
+                MirrorSource(id = 3, taskId = 1, url = goodServer2.url("/f").toString(), host = "good2", maxConnections = 1)
             )
             val chunks = MultiMirrorDownloadEngine.createInitialChunks(1L, goodPayload.size.toLong(), 64 * 1024L)
             val result = engine.runDownload(
@@ -164,6 +166,7 @@ class MultiMirrorDownloadEngineTest {
             assertEquals(MirrorStatus.QUARANTINED, badMirrorState.status)
         } finally {
             goodServer.shutdown()
+            goodServer2.shutdown()
             badServer.shutdown()
         }
     }
