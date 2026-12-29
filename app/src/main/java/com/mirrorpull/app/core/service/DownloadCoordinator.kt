@@ -17,6 +17,7 @@ import android.webkit.MimeTypeMap
 import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
+import androidx.room.withTransaction
 import com.mirrorpull.app.MirrorPullApp
 import com.mirrorpull.app.core.engine.ChecksumVerifier
 import com.mirrorpull.app.core.engine.EngineProgressEvent
@@ -139,9 +140,23 @@ class DownloadCoordinator(
     private val lastPersistMs = ConcurrentHashMap<Long, Long>()
     private val lastPersistedChunkCount = ConcurrentHashMap<Long, Int>()
 
+    @Volatile private var cachedHttpClient: OkHttpClient? = null
+    @Volatile private var cachedClientKey: String = ""
+
     private fun buildHttpClient(): OkHttpClient {
         val s = settingsRepository.settings.value
+        val key = "${s.connectTimeoutSec}|${s.readTimeoutSec}|${s.proxyHost.trim()}|${s.proxyPort}"
+        cachedHttpClient?.let { existing ->
+            if (cachedClientKey == key) return existing
+        }
+        val dispatcher = okhttp3.Dispatcher().apply {
+            maxRequests = 128
+            maxRequestsPerHost = 32
+        }
+        val pool = okhttp3.ConnectionPool(32, 5, TimeUnit.MINUTES)
         val builder = OkHttpClient.Builder()
+            .dispatcher(dispatcher)
+            .connectionPool(pool)
             .connectTimeout(s.connectTimeoutSec.toLong(), TimeUnit.SECONDS)
             .readTimeout(s.readTimeoutSec.toLong(), TimeUnit.SECONDS)
             .followRedirects(true)
@@ -150,7 +165,14 @@ class DownloadCoordinator(
         if (s.proxyHost.isNotBlank() && s.proxyPort in 1..65535) {
             builder.proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress(s.proxyHost.trim(), s.proxyPort)))
         }
-        return builder.build()
+        return builder.build().also {
+            cachedHttpClient = it
+            cachedClientKey = key
+        }
+    }
+
+    fun liveScaleActiveTasks() {
+        runningHandles.values.forEach { it.scaleWorkers() }
     }
 
     init {
@@ -439,7 +461,12 @@ class DownloadCoordinator(
         val mirrorId = mirrorDao.insert(mirrorEntity)
 
         val initialChunks = if (probe.totalBytes > 0 && probe.acceptsRanges) {
-            MultiMirrorDownloadEngine.createInitialChunks(taskId, probe.totalBytes, s.chunkSizeBytes)
+            MultiMirrorDownloadEngine.createInitialChunks(
+                taskId = taskId,
+                totalBytes = probe.totalBytes,
+                preferredChunkBytes = s.chunkSizeBytes,
+                targetParts = minOf(s.maxTotalConnectionsPerFile, s.maxConnectionsPerMirror).coerceAtLeast(1)
+            )
         } else emptyList()
 
         if (initialChunks.isNotEmpty()) {
@@ -602,20 +629,23 @@ class DownloadCoordinator(
             event.status == DownloadStatus.FAILED
         if (terminal || now - last >= 1500L) {
             lastPersistMs[taskId] = now
-            downloadDao.updateProgress(taskId, event.status.name, event.downloadedBytes, event.errorMessage)
-            event.mirrors.forEach { m ->
-                mirrorDao.updateState(m.id, m.status.name, m.bytesDownloaded, m.errorCount, m.lastError, m.latencyMs)
-            }
-            if (event.chunks.isNotEmpty()) {
-                val prevCount = lastPersistedChunkCount[taskId] ?: -1
-                if (event.chunks.size != prevCount) {
-                    // Replace full chunk list whenever tail-end splitting added new chunks
-                    chunkDao.deleteForTask(taskId)
-                    chunkDao.insertAll(event.chunks.map { it.toEntity() })
-                    lastPersistedChunkCount[taskId] = event.chunks.size
-                } else {
-                    event.chunks.forEach { c ->
-                        chunkDao.updateChunk(taskId, c.index, c.downloadedBytes, c.mirrorId, c.status.name)
+            database.withTransaction {
+                downloadDao.updateProgress(taskId, event.status.name, event.downloadedBytes, event.errorMessage)
+                event.mirrors.forEach { m ->
+                    mirrorDao.updateState(m.id, m.status.name, m.bytesDownloaded, m.errorCount, m.lastError, m.latencyMs)
+                }
+                if (event.chunks.isNotEmpty()) {
+                    val prevCount = lastPersistedChunkCount[taskId] ?: -1
+                    if (event.chunks.size != prevCount || terminal) {
+                        chunkDao.deleteForTask(taskId)
+                        chunkDao.insertAll(event.chunks.map { it.toEntity() })
+                        lastPersistedChunkCount[taskId] = event.chunks.size
+                    } else {
+                        event.chunks.forEach { c ->
+                            if (c.status != com.mirrorpull.app.core.model.ChunkStatus.COMPLETED) {
+                                chunkDao.updateChunk(taskId, c.index, c.downloadedBytes, c.mirrorId, c.status.name)
+                            }
+                        }
                     }
                 }
             }

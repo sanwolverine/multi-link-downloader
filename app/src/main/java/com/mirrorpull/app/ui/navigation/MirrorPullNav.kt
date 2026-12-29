@@ -281,7 +281,16 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
                                 settings = settings,
                                 hostRules = hostRules,
                                 onUpdate = { transform ->
-                                    scope.launch { coordinator.settingsRepository.update(transform) }
+                                    scope.launch {
+                                        val prev = coordinator.settingsRepository.settings.value
+                                        coordinator.settingsRepository.update(transform)
+                                        val next = coordinator.settingsRepository.settings.value
+                                        if (next.maxConnectionsPerMirror != prev.maxConnectionsPerMirror ||
+                                            next.maxTotalConnectionsPerFile != prev.maxTotalConnectionsPerFile
+                                        ) {
+                                            coordinator.liveScaleActiveTasks()
+                                        }
+                                    }
                                 },
                                 onSetHostLimit = { host, max -> coordinator.setManualHostLimit(host, max) },
                                 onRemoveHostLimit = { host -> coordinator.removeHostLimit(host) },

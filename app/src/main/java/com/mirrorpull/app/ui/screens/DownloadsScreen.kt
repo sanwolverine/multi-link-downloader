@@ -26,7 +26,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Image
-import androidx.compose.material.icons.rounded.InsertDriveFile
+import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -430,7 +430,7 @@ private fun categoryIcon(category: FileCategory): ImageVector = when (category) 
     FileCategory.DOCUMENT -> Icons.Rounded.Description
     FileCategory.APP -> Icons.Rounded.Android
     FileCategory.IMAGE -> Icons.Rounded.Image
-    FileCategory.OTHER -> Icons.Rounded.InsertDriveFile
+    FileCategory.OTHER -> Icons.AutoMirrored.Rounded.InsertDriveFile
 }
 
 private fun statusColor(status: DownloadStatus): Color = when (status) {

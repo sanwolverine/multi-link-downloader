@@ -151,14 +151,14 @@ fun SettingsScreen(
                     SliderRow(
                         title = "Total connections per file",
                         value = settings.maxTotalConnectionsPerFile,
-                        range = 1f..24f,
+                        range = 1f..32f,
                         valueLabel = "${settings.maxTotalConnectionsPerFile}",
                         onValueChange = { v -> onUpdate { it.copy(maxTotalConnectionsPerFile = v) } }
                     )
                     SliderRow(
                         title = "Max connections per mirror",
                         value = settings.maxConnectionsPerMirror,
-                        range = 1f..6f,
+                        range = 1f..16f,
                         valueLabel = "${settings.maxConnectionsPerMirror}",
                         onValueChange = { v -> onUpdate { it.copy(maxConnectionsPerMirror = v) } }
                     )
@@ -170,10 +170,10 @@ fun SettingsScreen(
                         onValueChange = { v -> onUpdate { it.copy(stallTimeoutSec = v) } }
                     )
                     SliderRow(
-                        title = "Chunk size (MB, 0 = Dynamic)",
+                        title = "Chunk size (MB, 0 = Auto)",
                         value = settings.chunkSizeMb,
                         range = 0f..8f,
-                        valueLabel = if (settings.chunkSizeMb == 0) "Dynamic" else "${settings.chunkSizeMb} MB",
+                        valueLabel = if (settings.chunkSizeMb == 0) "Auto (Equal Parts)" else "${settings.chunkSizeMb} MB",
                         onValueChange = { v -> onUpdate { it.copy(chunkSizeMb = v) } }
                     )
                     SliderRow(
@@ -369,8 +369,36 @@ fun SettingsScreen(
                 SettingsSection("Built-in Browser & Grabber") {
                     SwitchRow(
                         title = "Ad & popup host blocker",
+                        subtitle = "Blocks 120+ known ad, popunder, shortener & tracker domains",
                         checked = settings.browserAdBlockEnabled,
                         onCheckedChange = { v -> onUpdate { it.copy(browserAdBlockEnabled = v) } }
+                    )
+                    SwitchRow(
+                        title = "Block popups & overlays",
+                        subtitle = "Blocks popup tabs/dialogs, window.open spam & invisible click traps",
+                        checked = settings.browserBlockPopups,
+                        onCheckedChange = { v -> onUpdate { it.copy(browserBlockPopups = v) } }
+                    )
+                    SwitchRow(
+                        title = "Block auto-redirects (cross-domain)",
+                        subtitle = "Stops download pages from hijacking you to external domains",
+                        checked = settings.browserBlockRedirects,
+                        onCheckedChange = { v -> onUpdate { it.copy(browserBlockRedirects = v) } }
+                    )
+                    var customBlocked by remember(settings.browserCustomBlockedDomains) {
+                        mutableStateOf(settings.browserCustomBlockedDomains)
+                    }
+                    OutlinedTextField(
+                        value = customBlocked,
+                        onValueChange = { raw ->
+                            customBlocked = raw
+                            onUpdate { s -> s.copy(browserCustomBlockedDomains = raw) }
+                        },
+                        label = { Text("Custom blocked domains") },
+                        placeholder = { Text("e.g. spam.com, redirect.net") },
+                        supportingText = { Text("Comma or newline separated domains") },
+                        maxLines = 3,
+                        modifier = Modifier.fillMaxWidth()
                     )
                     SwitchRow(
                         title = "Desktop mode by default",
@@ -501,7 +529,7 @@ fun SettingsScreen(
                     SliderRow(
                         title = "Max connections",
                         value = maxConn,
-                        range = 1f..6f,
+                        range = 1f..16f,
                         valueLabel = "$maxConn",
                         onValueChange = { maxConn = it }
                     )

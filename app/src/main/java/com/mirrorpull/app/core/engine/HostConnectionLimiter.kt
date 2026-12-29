@@ -48,7 +48,7 @@ class HostConnectionLimiter(
     fun setManualRule(host: String, maxConnections: Int) {
         val norm = host.trim().lowercase(Locale.ROOT)
         if (norm.isBlank()) return
-        rules[norm] = HostConnectionRule(norm, maxConnections.coerceIn(1, 8), isAuto = false)
+        rules[norm] = HostConnectionRule(norm, maxConnections.coerceIn(1, 16), isAuto = false)
         onChanged?.invoke(snapshot())
     }
 

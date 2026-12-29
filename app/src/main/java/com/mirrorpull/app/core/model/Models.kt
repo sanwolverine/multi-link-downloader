@@ -257,9 +257,9 @@ data class AppSettings(
 
     // Engine & Performance
     val maxConcurrentDownloads: Int = 3,
-    val maxTotalConnectionsPerFile: Int = 8,
-    val maxConnectionsPerMirror: Int = 2,
-    val chunkSizeMb: Int = 2, // 0 = Dynamic
+    val maxTotalConnectionsPerFile: Int = 16,
+    val maxConnectionsPerMirror: Int = 8,
+    val chunkSizeMb: Int = 0, // 0 = Auto (equal initial segments + tail splitting)
     val dynamicWorkStealing: Boolean = true,
     val stallTimeoutSec: Int = 4, // Drop & reassign quiet connections when peers are flowing
     val globalSpeedLimitKbps: Int = 0, // 0 = Unlimited
@@ -290,6 +290,9 @@ data class AppSettings(
 
     // Built-in Browser & Grabber
     val browserAdBlockEnabled: Boolean = true,
+    val browserBlockPopups: Boolean = true,
+    val browserBlockRedirects: Boolean = true,
+    val browserCustomBlockedDomains: String = "",
     val browserDesktopMode: Boolean = false,
     val browserSearchEngine: String = "https://duckduckgo.com/?q=",
     val browserClearOnExit: Boolean = false,
@@ -307,5 +310,5 @@ data class AppSettings(
     val autoCheckUpdates: Boolean = true
 ) {
     val chunkSizeBytes: Long
-        get() = if (chunkSizeMb <= 0) 2L * 1024 * 1024 else chunkSizeMb.toLong() * 1024 * 1024
+        get() = if (chunkSizeMb <= 0) 0L else chunkSizeMb.toLong() * 1024 * 1024
 }

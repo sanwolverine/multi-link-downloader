@@ -240,4 +240,60 @@ class MultiMirrorDownloadEngineTest {
             server.shutdown()
         }
     }
+
+    @Test
+    fun `equal initial partitioning divides cleanly and batched writes preserve SHA-256`() = runTest {
+        val total = 2_097_152 // 2 MB -> 8 exact equal parts of 256 KB
+        val autoChunks = MultiMirrorDownloadEngine.createInitialChunks(
+            taskId = 42L,
+            totalBytes = total.toLong(),
+            preferredChunkBytes = 0L,
+            targetParts = 8
+        )
+        assertEquals(8, autoChunks.size)
+        assertEquals(0L, autoChunks.first().startByte)
+        assertEquals(total.toLong() - 1L, autoChunks.last().endByte)
+        for (i in 1 until autoChunks.size) {
+            assertEquals(autoChunks[i - 1].endByte + 1L, autoChunks[i].startByte)
+        }
+
+        val payload = Random(909).nextBytes(total)
+        val expectedSha = ChecksumVerifier.hashBytes(payload, HashAlgorithm.SHA256)
+        val s1 = createRangeServer(payload)
+        val s2 = createRangeServer(payload)
+        try {
+            val outFile = tempFolder.newFile("batched.bin")
+            val engine = MultiMirrorDownloadEngine(
+                client = OkHttpClient(),
+                settingsProvider = {
+                    AppSettings(
+                        maxTotalConnectionsPerFile = 8,
+                        maxConnectionsPerMirror = 4,
+                        chunkSizeMb = 0,
+                        autoVerifyChecksum = true
+                    )
+                }
+            )
+            val mirrors = listOf(
+                MirrorSource(id = 1, taskId = 42L, url = s1.url("/f").toString(), host = "m1", maxConnections = 4),
+                MirrorSource(id = 2, taskId = 42L, url = s2.url("/f").toString(), host = "m2", maxConnections = 4)
+            )
+            val result = engine.runDownload(
+                taskId = 42L,
+                outputFile = outFile,
+                totalBytes = total.toLong(),
+                initialMirrors = mirrors,
+                initialChunks = autoChunks,
+                expectedChecksumAlgo = HashAlgorithm.SHA256,
+                expectedChecksumHex = expectedSha,
+                onEvent = {}
+            )
+            assertEquals(DownloadStatus.COMPLETED, result.status)
+            assertEquals(VerificationStatus.VERIFIED, result.verification?.status)
+            assertArrayEquals(payload, outFile.readBytes())
+        } finally {
+            s1.shutdown()
+            s2.shutdown()
+        }
+    }
 }
