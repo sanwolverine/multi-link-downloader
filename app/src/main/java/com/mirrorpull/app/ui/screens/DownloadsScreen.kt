@@ -1,5 +1,7 @@
 package com.mirrorpull.app.ui.screens
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -36,6 +38,7 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.VideoFile
 import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -198,11 +201,38 @@ fun DownloadsScreen(
                         }
                     }
                     IconButton(onClick = onOpenWifiShare) {
-                        Icon(
-                            androidx.compose.material.icons.Icons.Rounded.Wifi,
-                            contentDescription = "Wi-Fi Transfer",
-                            tint = if (wifiShareActive) Color(0xFF10B981) else MaterialTheme.colorScheme.onSurface
-                        )
+                        Box(
+                            modifier = Modifier.size(34.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = if (wifiShareActive) {
+                                    Modifier
+                                        .size(32.dp)
+                                        .background(Color(0xFF10B981).copy(alpha = 0.18f), CircleShape)
+                                        .border(1.dp, Color(0xFF10B981).copy(alpha = 0.65f), CircleShape)
+                                } else {
+                                    Modifier.size(32.dp)
+                                },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = if (wifiShareActive) Icons.Rounded.Wifi else Icons.Rounded.WifiOff,
+                                    contentDescription = if (wifiShareActive) "Wi-Fi Server On" else "Wi-Fi Server Off",
+                                    tint = if (wifiShareActive) Color(0xFF10B981) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            if (wifiShareActive) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .size(10.dp)
+                                        .background(Color(0xFF10B981), CircleShape)
+                                        .border(1.5.dp, MaterialTheme.colorScheme.surface, CircleShape)
+                                )
+                            }
+                        }
                     }
                     if (activeTasks.isNotEmpty()) {
                         IconButton(onClick = onPauseAll) {
@@ -238,6 +268,39 @@ fun DownloadsScreen(
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 4.dp)
                 )
+            }
+
+            if (wifiShareActive) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = Color(0xFF10B981).copy(alpha = 0.14f),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF10B981).copy(alpha = 0.45f)),
+                    onClick = onOpenWifiShare,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .background(Color(0xFF10B981), CircleShape)
+                        )
+                        Text(
+                            text = "Wi-Fi Server ON — tap to manage or turn off",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFF10B981),
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
             }
 
             LazyRow(

@@ -304,7 +304,6 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
                                 dualNetworkStatus = dualNetworkStatus,
                                 wifiShareActive = lanShareUrl != null,
                                 onOpenWifiShare = {
-                                    if (lanShareUrl == null) coordinator.startLanShare(null)
                                     showWifiShareDialog = true
                                 },
                                 onOpenAddDialog = { showAddDialog = true },
@@ -504,27 +503,31 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
         )
     }
 
-    if (showWifiShareDialog && lanShareUrl != null) {
-        val activeUrl = lanShareUrl!!
+    if (showWifiShareDialog) {
         com.mirrorpull.app.ui.components.WifiShareDialog(
-            serverUrl = activeUrl,
+            isRunning = lanShareUrl != null,
+            serverUrl = lanShareUrl,
             events = lanTransferEvents,
-            onCopyUrl = {
+            onToggleServer = { enable ->
+                if (enable) {
+                    coordinator.startLanShare(null)
+                    scope.launch { snackbarHostState.showSnackbar("Wi-Fi Server started") }
+                } else {
+                    coordinator.stopLanShare()
+                    scope.launch { snackbarHostState.showSnackbar("Wi-Fi Server stopped") }
+                }
+            },
+            onCopyUrl = { activeUrl ->
                 val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
                 cm.setPrimaryClip(android.content.ClipData.newPlainText("url", activeUrl))
                 scope.launch { snackbarHostState.showSnackbar("Copied $activeUrl") }
             },
-            onShareUrl = {
+            onShareUrl = { activeUrl ->
                 val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
                     type = "text/plain"
                     putExtra(android.content.Intent.EXTRA_TEXT, activeUrl)
                 }
                 runCatching { context.startActivity(android.content.Intent.createChooser(intent, "Share Wi-Fi Transfer URL")) }
-            },
-            onStop = {
-                coordinator.stopLanShare()
-                showWifiShareDialog = false
-                scope.launch { snackbarHostState.showSnackbar("Wi-Fi Transfer stopped") }
             },
             onDismiss = { showWifiShareDialog = false }
         )

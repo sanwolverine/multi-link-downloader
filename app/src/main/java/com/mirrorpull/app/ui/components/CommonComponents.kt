@@ -439,48 +439,104 @@ fun DualNetworkMeter(
 
 @Composable
 fun WifiShareDialog(
-    serverUrl: String,
+    isRunning: Boolean,
+    serverUrl: String?,
     events: List<com.mirrorpull.app.core.transfer.TransferLogEvent>,
-    onCopyUrl: () -> Unit,
-    onShareUrl: () -> Unit,
-    onStop: () -> Unit,
+    onToggleServer: (Boolean) -> Unit,
+    onCopyUrl: (String) -> Unit,
+    onShareUrl: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
     androidx.compose.material3.AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Wi-Fi Transfer Active") },
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Wi-Fi Transfer")
+                StatusPill(
+                    text = if (isRunning) "ON" else "OFF",
+                    color = if (isRunning) Color(0xFF10B981) else Color(0xFF64748B)
+                )
+            }
+        },
         text = {
             androidx.compose.foundation.layout.Column(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text(
-                    "Open this address on any PC, tablet, or phone on the same Wi-Fi to download shared files or upload files directly into MirrorPull:",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
                 Surface(
                     shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer,
+                    color = if (isRunning) {
+                        Color(0xFF10B981).copy(alpha = 0.12f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant
+                    },
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(
-                        text = serverUrl,
-                        style = MaterialTheme.typography.titleMedium.copy(
-                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace
-                        ),
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.padding(12.dp)
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        androidx.compose.foundation.layout.Column(
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                text = "Wi-Fi Server",
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            Text(
+                                text = if (isRunning) "Running on local Wi-Fi" else "Stopped (off by default)",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        androidx.compose.material3.Switch(
+                            checked = isRunning,
+                            onCheckedChange = onToggleServer
+                        )
+                    }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    androidx.compose.material3.OutlinedButton(
-                        onClick = onCopyUrl,
-                        modifier = Modifier.weight(1f)
-                    ) { Text("Copy URL") }
-                    androidx.compose.material3.OutlinedButton(
-                        onClick = onShareUrl,
-                        modifier = Modifier.weight(1f)
-                    ) { Text("Share") }
+                if (isRunning && serverUrl != null) {
+                    Text(
+                        "Open this address on any PC, tablet, or phone on the same Wi-Fi to download shared files or upload files directly into MirrorPull:",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = serverUrl,
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace
+                            ),
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        androidx.compose.material3.OutlinedButton(
+                            onClick = { onCopyUrl(serverUrl) },
+                            modifier = Modifier.weight(1f)
+                        ) { Text("Copy URL") }
+                        androidx.compose.material3.OutlinedButton(
+                            onClick = { onShareUrl(serverUrl) },
+                            modifier = Modifier.weight(1f)
+                        ) { Text("Share") }
+                    }
+                } else {
+                    Text(
+                        "Turn on the Wi-Fi server to download shared files or upload files from any device on the same network.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
                 if (events.isNotEmpty()) {
                     Text("Recent transfers", style = MaterialTheme.typography.labelMedium)
@@ -506,16 +562,28 @@ fun WifiShareDialog(
             }
         },
         confirmButton = {
-            androidx.compose.material3.Button(
-                onClick = onStop,
-                colors = androidx.compose.material3.ButtonDefaults.buttonColors(
-                    containerColor = Color(0xFFEF4444),
-                    contentColor = Color.White
-                )
-            ) { Text("Stop Server") }
+            if (isRunning) {
+                androidx.compose.material3.Button(
+                    onClick = { onToggleServer(false) },
+                    colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFFEF4444),
+                        contentColor = Color.White
+                    )
+                ) { Text("Stop Server") }
+            } else {
+                androidx.compose.material3.Button(
+                    onClick = { onToggleServer(true) },
+                    colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFF10B981),
+                        contentColor = Color.White
+                    )
+                ) { Text("Start Server") }
+            }
         },
         dismissButton = {
-            androidx.compose.material3.TextButton(onClick = onDismiss) { Text("Keep Running") }
+            androidx.compose.material3.TextButton(onClick = onDismiss) {
+                Text(if (isRunning) "Keep Running" else "Close")
+            }
         }
     )
 }
