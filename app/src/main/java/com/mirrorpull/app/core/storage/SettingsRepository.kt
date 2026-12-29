@@ -60,6 +60,7 @@ class SettingsRepository(private val context: Context) {
             prefs[KEY_CONNECT_TIMEOUT] = next.connectTimeoutSec
             prefs[KEY_READ_TIMEOUT] = next.readTimeoutSec
 
+            prefs[KEY_DUAL_NETWORK] = next.dualNetworkEnabled
             prefs[KEY_WIFI_ONLY] = next.wifiOnly
             prefs[KEY_IDENTITY_ENCODING] = next.enforceIdentityEncoding
             prefs[KEY_UA_PRESET] = next.userAgentPreset
@@ -113,6 +114,7 @@ class SettingsRepository(private val context: Context) {
         retryCount = (this[KEY_RETRY_COUNT] ?: 5).coerceIn(0, 20),
         connectTimeoutSec = (this[KEY_CONNECT_TIMEOUT] ?: 20).coerceIn(5, 120),
         readTimeoutSec = (this[KEY_READ_TIMEOUT] ?: 30).coerceIn(5, 180),
+        dualNetworkEnabled = this[KEY_DUAL_NETWORK] ?: false,
         wifiOnly = this[KEY_WIFI_ONLY] ?: false,
         enforceIdentityEncoding = this[KEY_IDENTITY_ENCODING] ?: true,
         userAgentPreset = this[KEY_UA_PRESET] ?: "MOBILE",
@@ -161,6 +163,7 @@ class SettingsRepository(private val context: Context) {
         private val KEY_RETRY_COUNT = intPreferencesKey("retry_count")
         private val KEY_CONNECT_TIMEOUT = intPreferencesKey("connect_timeout")
         private val KEY_READ_TIMEOUT = intPreferencesKey("read_timeout")
+        private val KEY_DUAL_NETWORK = booleanPreferencesKey("dual_network_enabled")
         private val KEY_WIFI_ONLY = booleanPreferencesKey("wifi_only")
         private val KEY_IDENTITY_ENCODING = booleanPreferencesKey("identity_encoding")
         private val KEY_UA_PRESET = stringPreferencesKey("ua_preset")

@@ -62,7 +62,8 @@ data class EngineProgressEvent(
 class MultiMirrorDownloadEngine(
     private val client: OkHttpClient,
     private val settingsProvider: () -> AppSettings,
-    private val hostLimiter: HostConnectionLimiter = HostConnectionLimiter()
+    private val hostLimiter: HostConnectionLimiter = HostConnectionLimiter(),
+    private val laneProvider: NetworkLaneProvider = DefaultLaneProvider
 ) {
 
     class RunningTask internal constructor(
@@ -525,6 +526,14 @@ class MultiMirrorDownloadEngine(
                                 continue
                             }
 
+                            val lanes = laneProvider.availableLanes()
+                            val activeLane = LaneScheduler.assignLane(
+                                workerIndex = (workerId - 1L).toInt(),
+                                availableLanes = lanes,
+                                hostPinnedToDefault = laneProvider.isHostPinnedToDefault(mirror.source.host)
+                            )
+                            val laneClient = laneProvider.clientForLane(activeLane, client)
+
                             val req = buildRequest(
                                 url = mirror.source.url,
                                 headers = mirror.source.headers,
@@ -535,7 +544,7 @@ class MultiMirrorDownloadEngine(
                                 .build()
 
                             val reqStartNs = System.nanoTime()
-                            client.newCall(req).execute().use { resp ->
+                            laneClient.newCall(req).execute().use { resp ->
                                 val elapsedMs = (System.nanoTime() - reqStartNs) / 1_000_000L
                                 if (mirror.latencyMs == null || elapsedMs in 1..15_000) {
                                     val rtt = LatencyUtils.estimateRttMs(elapsedMs, mirror.source.url)
@@ -544,6 +553,19 @@ class MultiMirrorDownloadEngine(
 
                                 when {
                                     resp.code == 401 || resp.code == 403 || resp.code == 410 -> {
+                                        // If secondary cellular lane hits 401/403 on an IP-locked signed URL while Wi-Fi is up,
+                                        // pin this host to default network and re-queue the chunk instead of expiring the mirror!
+                                        if (activeLane == NetworkLane.CELLULAR && lanes.contains(NetworkLane.WIFI) &&
+                                            (resp.code == 401 || resp.code == 403)
+                                        ) {
+                                            laneProvider.recordLaneAuthRejection(activeLane, mirror.source.host)
+                                            mutex.withLock {
+                                                chunk.status = ChunkStatus.PENDING
+                                                chunk.mirrorId = null
+                                                chunk.activeJob = null
+                                            }
+                                            return@use
+                                        }
                                         mutex.withLock {
                                             chunk.status = ChunkStatus.PENDING
                                             chunk.mirrorId = null
@@ -663,6 +685,7 @@ class MultiMirrorDownloadEngine(
                                         mirror.bytesDownloaded.addAndGet(allowedWrite.toLong())
                                         mirror.windowBytes.addAndGet(allowedWrite.toLong())
                                         totalWindowBytes.addAndGet(allowedWrite.toLong())
+                                        laneProvider.recordLaneBytes(activeLane, allowedWrite.toLong())
 
                                         applyRateLimit(allowedWrite)
                                     }

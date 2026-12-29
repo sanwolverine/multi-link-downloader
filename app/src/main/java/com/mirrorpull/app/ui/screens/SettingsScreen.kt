@@ -69,6 +69,7 @@ import com.mirrorpull.app.core.service.BatteryOptimizationHelper
 @Composable
 fun SettingsScreen(
     settings: AppSettings,
+    dualNetworkStatus: com.mirrorpull.app.core.engine.DualNetworkStatus,
     hostRules: List<HostConnectionRule>,
     onUpdate: ((AppSettings) -> AppSettings) -> Unit,
     onSetHostLimit: (host: String, maxConnections: Int) -> Unit,
@@ -245,10 +246,42 @@ fun SettingsScreen(
             item(key = "network") {
                 SettingsSection("Network & Proxy") {
                     SwitchRow(
+                        title = "Wi-Fi + Mobile Data Boost (No root)",
+                        subtitle = "Combines both connections simultaneously using parallel HTTP Range chunks",
+                        checked = settings.dualNetworkEnabled,
+                        onCheckedChange = { v ->
+                            onUpdate { s ->
+                                if (v) s.copy(dualNetworkEnabled = true, wifiOnly = false)
+                                else s.copy(dualNetworkEnabled = false)
+                            }
+                        }
+                    )
+                    if (settings.dualNetworkEnabled) {
+                        val badgeColor = when {
+                            dualNetworkStatus.isBonded -> androidx.compose.ui.graphics.Color(0xFF10B981)
+                            dualNetworkStatus.wifiAvailable || dualNetworkStatus.cellularAvailable -> androidx.compose.ui.graphics.Color(0xFF0EA5E9)
+                            else -> androidx.compose.ui.graphics.Color(0xFFF59E0B)
+                        }
+                        com.mirrorpull.app.ui.components.StatusPill(
+                            text = dualNetworkStatus.note ?: "Ready — will bond Wi-Fi + Mobile Data on next download",
+                            color = badgeColor
+                        )
+                        Text(
+                            "Tip: Keep Mobile Data turned ON in Quick Settings. On some phones, enable \"Mobile data always active\" in Developer Options so Android keeps both radios awake.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    SwitchRow(
                         title = "Wi-Fi only",
                         subtitle = "Pause downloads on metered mobile data",
                         checked = settings.wifiOnly,
-                        onCheckedChange = { v -> onUpdate { it.copy(wifiOnly = v) } }
+                        onCheckedChange = { v ->
+                            onUpdate { s ->
+                                if (v) s.copy(wifiOnly = true, dualNetworkEnabled = false)
+                                else s.copy(wifiOnly = false)
+                            }
+                        }
                     )
                     SwitchRow(
                         title = "Enforce Accept-Encoding: identity",

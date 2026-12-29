@@ -93,6 +93,7 @@ private enum class TaskSort(val label: String) {
 fun DownloadsScreen(
     tasks: List<DownloadTaskSnapshot>,
     speedHistory: List<Long>,
+    dualNetworkStatus: com.mirrorpull.app.core.engine.DualNetworkStatus,
     wifiShareActive: Boolean,
     onOpenWifiShare: () -> Unit,
     onOpenAddDialog: () -> Unit,
@@ -302,6 +303,48 @@ fun DownloadsScreen(
                                             color = MaterialTheme.colorScheme.primary,
                                             height = 40.dp
                                         )
+                                    }
+                                    if (dualNetworkStatus.bondingRequested) {
+                                        val wSpeed = dualNetworkStatus.wifiSpeedBps
+                                        val cSpeed = dualNetworkStatus.cellularSpeedBps
+                                        val sumSpeed = (wSpeed + cSpeed).coerceAtLeast(1L).toFloat()
+                                        val wFrac = (wSpeed.toFloat() / sumSpeed).coerceIn(0.05f, 0.95f)
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            StatusPill(
+                                                "Wi-Fi ${Formatters.speed(wSpeed)}",
+                                                if (dualNetworkStatus.wifiAvailable) Color(0xFF0EA5E9) else Color(0xFF64748B)
+                                            )
+                                            StatusPill(
+                                                "Mobile ${Formatters.speed(cSpeed)}",
+                                                if (dualNetworkStatus.cellularAvailable) Color(0xFF10B981) else Color(0xFF64748B)
+                                            )
+                                        }
+                                        if (dualNetworkStatus.isBonded && (wSpeed > 0L || cSpeed > 0L)) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(6.dp)
+                                            ) {
+                                                Surface(
+                                                    color = Color(0xFF0EA5E9),
+                                                    shape = RoundedCornerShape(topStart = 99.dp, bottomStart = 99.dp),
+                                                    modifier = Modifier
+                                                        .weight(wFrac)
+                                                        .height(6.dp)
+                                                ) {}
+                                                Surface(
+                                                    color = Color(0xFF10B981),
+                                                    shape = RoundedCornerShape(topEnd = 99.dp, bottomEnd = 99.dp),
+                                                    modifier = Modifier
+                                                        .weight((1f - wFrac).coerceAtLeast(0.05f))
+                                                        .height(6.dp)
+                                                ) {}
+                                            }
+                                        }
                                     }
                                 }
                             }

@@ -73,6 +73,7 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
     val tasks by coordinator.tasks.collectAsState()
     val totalSpeedHistory by coordinator.totalSpeedHistory.collectAsState()
     val taskSpeedHistories by coordinator.taskSpeedHistories.collectAsState()
+    val dualNetworkStatus by coordinator.dualNetworkStatus.collectAsState()
     val lanShareUrl by coordinator.lanShareUrl.collectAsState()
     val lanTransferEvents by coordinator.lanTransferEvents.collectAsState()
     val settings by coordinator.settingsRepository.settings.collectAsState()
@@ -299,6 +300,7 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
                             RootTab.DOWNLOADS -> DownloadsScreen(
                                 tasks = tasks,
                                 speedHistory = totalSpeedHistory,
+                                dualNetworkStatus = dualNetworkStatus,
                                 wifiShareActive = lanShareUrl != null,
                                 onOpenWifiShare = {
                                     if (lanShareUrl == null) coordinator.startLanShare(null)
@@ -316,6 +318,7 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
                             )
                             RootTab.SETTINGS -> SettingsScreen(
                                 settings = settings,
+                                dualNetworkStatus = dualNetworkStatus,
                                 hostRules = hostRules,
                                 onUpdate = { transform ->
                                     scope.launch {
@@ -326,6 +329,11 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
                                             next.maxTotalConnectionsPerFile != prev.maxTotalConnectionsPerFile
                                         ) {
                                             coordinator.liveScaleActiveTasks()
+                                        }
+                                        if (next.dualNetworkEnabled != prev.dualNetworkEnabled ||
+                                            next.wifiOnly != prev.wifiOnly
+                                        ) {
+                                            coordinator.syncDualNetworkBondingState()
                                         }
                                     }
                                 },

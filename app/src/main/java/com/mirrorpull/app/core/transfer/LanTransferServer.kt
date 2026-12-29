@@ -207,16 +207,51 @@ class LanTransferServer(
   </div>
   <div class="card">
     <h2>Send to Phone (Upload)</h2>
-    <form class="drop" method="POST" action="/upload" enctype="multipart/form-data">
-      <input type="file" name="file" required multiple>
-      <button class="btn up" type="submit">Upload to MirrorPull</button>
+    <form id="upForm" class="drop" method="POST" action="/upload" enctype="multipart/form-data">
+      <input id="fileInput" type="file" name="file" required multiple>
+      <button id="upBtn" class="btn up" type="submit">Upload to MirrorPull</button>
     </form>
+    <div id="progWrap" style="display:none;margin-top:12px;">
+      <div style="height:8px;background:#1e293b;border-radius:99px;overflow:hidden;">
+        <div id="progBar" style="height:100%;width:0%;background:#10b981;transition:width .15s;"></div>
+      </div>
+      <div id="progText" style="font-size:12px;color:#94a3b8;margin-top:6px;">Preparing upload…</div>
+    </div>
   </div>
   <div class="card">
     <h2>Download from Phone (${files.size})</h2>
     $rowsHtml
   </div>
 </div>
+<script>
+  (function(){
+    var f=document.getElementById('upForm'),inp=document.getElementById('fileInput'),
+        btn=document.getElementById('upBtn'),pw=document.getElementById('progWrap'),
+        pb=document.getElementById('progBar'),pt=document.getElementById('progText');
+    if(!f||!window.XMLHttpRequest)return;
+    function fmt(b){var u=['B','KB','MB','GB'];var i=0;while(b>=1024&&i<3){b/=1024;i++;}return i===0?b+' B':b.toFixed(1)+' '+u[i];}
+    f.addEventListener('submit',function(e){
+      if(!inp.files||!inp.files.length)return;
+      e.preventDefault();
+      var fd=new FormData(f),xhr=new XMLHttpRequest(),t0=Date.now();
+      btn.disabled=true;pw.style.display='block';pb.style.width='0%';pt.textContent='Starting upload…';
+      xhr.upload.onprogress=function(ev){
+        if(!ev.lengthComputable)return;
+        var pct=Math.min(100,Math.round(ev.loaded*100/ev.total));
+        var dt=Math.max(0.1,(Date.now()-t0)/1000);
+        pb.style.width=pct+'%';
+        pt.textContent=pct+'% • '+fmt(ev.loaded)+' / '+fmt(ev.total)+' • '+fmt(ev.loaded/dt)+'/s';
+      };
+      xhr.onload=function(){
+        btn.disabled=false;
+        if(xhr.status>=200&&xhr.status<300){pb.style.width='100%';pt.textContent='✓ Upload complete! Saved to Downloads/MirrorPull.';inp.value='';}
+        else{pt.textContent='Upload failed (HTTP '+xhr.status+')';}
+      };
+      xhr.onerror=function(){btn.disabled=false;pt.textContent='Network error during upload';};
+      xhr.open('POST','/upload',true);xhr.send(fd);
+    });
+  })();
+</script>
 </body>
 </html>"""
         sendText(out, 200, "OK", "text/html; charset=utf-8", html)

@@ -268,6 +268,7 @@ data class AppSettings(
     val readTimeoutSec: Int = 30,
 
     // Network & Sessions
+    val dualNetworkEnabled: Boolean = false, // Wi-Fi + Mobile Data bonded download (no root)
     val wifiOnly: Boolean = false,
     val enforceIdentityEncoding: Boolean = true,
     val userAgentPreset: String = "MOBILE", // MOBILE, DESKTOP, CUSTOM

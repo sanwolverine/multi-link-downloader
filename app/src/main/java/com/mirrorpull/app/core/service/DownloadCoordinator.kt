@@ -150,6 +150,28 @@ class DownloadCoordinator(
     private val _linkGrabberState = MutableStateFlow(LinkGrabberState())
     val linkGrabberState: StateFlow<LinkGrabberState> = _linkGrabberState.asStateFlow()
 
+    val dualNetworkManager = DualNetworkBondManager(
+        context = context,
+        connectTimeoutSec = { settingsRepository.settings.value.connectTimeoutSec },
+        readTimeoutSec = { settingsRepository.settings.value.readTimeoutSec },
+        proxyConfig = {
+            val s = settingsRepository.settings.value
+            s.proxyHost.trim() to s.proxyPort
+        }
+    )
+    val dualNetworkStatus: StateFlow<com.mirrorpull.app.core.engine.DualNetworkStatus> =
+        dualNetworkManager.status
+
+    fun syncDualNetworkBondingState() {
+        val s = settingsRepository.settings.value
+        val shouldBond = s.dualNetworkEnabled && !s.wifiOnly && runningHandles.isNotEmpty()
+        if (shouldBond) {
+            dualNetworkManager.startBonding()
+        } else {
+            dualNetworkManager.stopBonding()
+        }
+    }
+
     fun runLinkGrabber(rawInput: String, headers: Map<String, String> = emptyMap()) {
         if (rawInput.isBlank()) return
         _linkGrabberState.value = LinkGrabberState(
@@ -708,12 +730,16 @@ class DownloadCoordinator(
         }
 
         DownloadForegroundService.ensureStarted(context)
+        if (s.dualNetworkEnabled && !s.wifiOnly) {
+            dualNetworkManager.startBonding()
+        }
 
         scope.launch {
             val engine = MultiMirrorDownloadEngine(
                 client = buildHttpClient(),
                 settingsProvider = { settingsRepository.settings.value },
-                hostLimiter = hostLimiter
+                hostLimiter = hostLimiter,
+                laneProvider = dualNetworkManager
             )
             updateTask(taskId) { it.copy(status = DownloadStatus.DOWNLOADING, errorMessage = null) }
 
@@ -761,9 +787,15 @@ class DownloadCoordinator(
                 if (settingsRepository.settings.value.notifyOnComplete) {
                     notifyComplete(task.fileName, finalEvent.verification)
                 }
-                _tasks.value.firstOrNull { it.status == DownloadStatus.QUEUED }?.let { queued ->
-                    startOrResumeTask(queued.id)
-                }
+            }
+
+            // Always advance the queue if a slot freed up (even after pause/failure),
+            // and stop dual-network cellular bonding immediately when idle to save battery.
+            val nextQueued = _tasks.value.firstOrNull { it.status == DownloadStatus.QUEUED }
+            if (nextQueued != null && runningHandles.size < settingsRepository.settings.value.maxConcurrentDownloads) {
+                startOrResumeTask(nextQueued.id)
+            } else if (runningHandles.isEmpty()) {
+                dualNetworkManager.stopBonding()
             }
         }
     }
