@@ -9,6 +9,7 @@ import com.mirrorpull.app.core.model.MirrorSource
 import com.mirrorpull.app.core.model.MirrorStatus
 import com.mirrorpull.app.core.model.VerificationResult
 import com.mirrorpull.app.core.model.VerificationStatus
+import com.mirrorpull.app.core.util.AppLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -24,8 +25,11 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.Closeable
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
@@ -35,6 +39,40 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.ceil
 import kotlin.math.min
+
+/**
+ * Pure-JVM storage target abstraction so downloads can write directly into
+ * a regular File (legacy / JVM tests) or a MediaStore ParcelFileDescriptor
+ * FileChannel (Android 10+ zero-copy direct Downloads/MirrorPull writes).
+ */
+interface EngineStorage : Closeable {
+    val channel: FileChannel
+    fun currentLength(): Long
+    fun setLength(bytes: Long)
+    fun openReadStream(): InputStream
+    fun openWriteStream(): OutputStream
+    fun description(): String
+}
+
+class FileEngineStorage(private val file: File) : EngineStorage {
+    private val raf: RandomAccessFile by lazy {
+        file.parentFile?.mkdirs()
+        RandomAccessFile(file, "rw")
+    }
+    override val channel: FileChannel get() = raf.channel
+    override fun currentLength(): Long = runCatching { if (file.exists()) file.length() else 0L }.getOrDefault(0L)
+    override fun setLength(bytes: Long) { raf.setLength(bytes) }
+    override fun openReadStream(): InputStream = file.inputStream()
+    override fun openWriteStream(): OutputStream {
+        file.parentFile?.mkdirs()
+        return file.outputStream()
+    }
+    override fun description(): String = file.absolutePath
+    override fun close() {
+        runCatching { raf.channel.close() }
+        runCatching { raf.close() }
+    }
+}
 
 data class EngineProgressEvent(
     val status: DownloadStatus,
@@ -235,6 +273,39 @@ class MultiMirrorDownloadEngine(
             }
             return chunks
         }
+
+        /**
+         * Verifies that [chunks] contiguously cover `[0, totalBytes - 1]` with no holes.
+         * Returns any uncovered inclusive byte ranges so the engine can repair them instead of
+         * falsely marking an incomplete file as COMPLETED.
+         */
+        fun findMissingByteRanges(chunks: List<ChunkState>, totalBytes: Long): List<LongRange> {
+            if (totalBytes <= 0L) return emptyList()
+            if (chunks.isEmpty()) return listOf(0L until totalBytes)
+            val sorted = chunks.sortedBy { it.startByte }
+            val gaps = mutableListOf<LongRange>()
+            var cursor = 0L
+            for (c in sorted) {
+                val start = c.startByte.coerceAtLeast(0L)
+                val end = c.endByte.coerceAtMost(totalBytes - 1L)
+                if (start > cursor) {
+                    gaps += cursor..(start - 1L)
+                }
+                if (c.downloadedBytes < c.length) {
+                    val haveUntil = (start + c.downloadedBytes).coerceAtLeast(cursor)
+                    if (haveUntil <= end) {
+                        gaps += haveUntil..end
+                    }
+                }
+                if (end + 1L > cursor) {
+                    cursor = end + 1L
+                }
+            }
+            if (cursor < totalBytes) {
+                gaps += cursor..(totalBytes - 1L)
+            }
+            return gaps
+        }
     }
 
     suspend fun runDownload(
@@ -245,6 +316,7 @@ class MultiMirrorDownloadEngine(
         initialChunks: List<ChunkState>,
         expectedChecksumAlgo: HashAlgorithm? = null,
         expectedChecksumHex: String? = null,
+        storageFactory: (() -> EngineStorage)? = null,
         onRunningHandleReady: ((RunningTask) -> Unit)? = null,
         onEvent: suspend (EngineProgressEvent) -> Unit
     ): EngineProgressEvent {
@@ -269,8 +341,10 @@ class MultiMirrorDownloadEngine(
         }.toMutableList()
         val nextChunkIndex = AtomicInteger((chunksList.maxOfOrNull { it.index } ?: -1) + 1)
 
-        val parentDir = outputFile.parentFile
-        if (parentDir != null && !parentDir.exists()) parentDir.mkdirs()
+        if (storageFactory == null) {
+            val parentDir = outputFile.parentFile
+            if (parentDir != null && !parentDir.exists()) parentDir.mkdirs()
+        }
 
         val supportsRangePool = totalBytes > 0L && chunksList.isNotEmpty() &&
             initialMirrors.any { it.acceptsRanges }
@@ -284,19 +358,27 @@ class MultiMirrorDownloadEngine(
         val limiterBytes = AtomicLong(0L)
         val lastGlobalByteMs = AtomicLong(System.currentTimeMillis())
 
-        fun computeDownloadedTotal(): Long = chunksList.sumOf { it.downloadedBytes.coerceAtMost(it.length) }
-
         suspend fun emitProgress(
             status: DownloadStatus,
             verification: VerificationResult? = null,
             errorMessage: String? = null
         ): EngineProgressEvent {
-            val dl = if (supportsRangePool) computeDownloadedTotal() else mirrorsMap.values.maxOfOrNull { it.bytesDownloaded.get() } ?: 0L
-            val speed = lastEmaSpeed
-            val eta = if (totalBytes > 0L && speed > 0L && dl < totalBytes) {
+            val (dl, snapshotChunks) = if (supportsRangePool) {
+                mutex.withLock {
+                    val sum = chunksList.sumOf { it.downloadedBytes.coerceAtMost(it.length) }
+                    val snap = chunksList.map { it.snapshot(taskId) }
+                    sum to snap
+                }
+            } else {
+                (mirrorsMap.values.maxOfOrNull { it.bytesDownloaded.get() } ?: 0L) to emptyList()
+            }
+            val isTerminal = status == DownloadStatus.COMPLETED ||
+                status == DownloadStatus.PAUSED ||
+                status == DownloadStatus.FAILED
+            val speed = if (isTerminal) 0L else lastEmaSpeed
+            val eta = if (!isTerminal && totalBytes > 0L && speed > 0L && dl < totalBytes) {
                 (totalBytes - dl) / speed
             } else null
-            val snapshotChunks = mutex.withLock { chunksList.map { it.snapshot(taskId) } }
             val event = EngineProgressEvent(
                 status = status,
                 downloadedBytes = dl.coerceAtMost(if (totalBytes > 0) totalBytes else Long.MAX_VALUE),
@@ -317,6 +399,7 @@ class MultiMirrorDownloadEngine(
             return runSingleStreamFallback(
                 taskId = taskId,
                 outputFile = outputFile,
+                storageFactory = storageFactory,
                 mirrors = mirrorsMap.values.map { it },
                 totalBytes = totalBytes,
                 expectedChecksumAlgo = expectedChecksumAlgo,
@@ -342,11 +425,19 @@ class MultiMirrorDownloadEngine(
             )
         }
 
-        val raf = RandomAccessFile(outputFile, "rw")
-        if (settings.preallocateSpace || raf.length() < totalBytes) {
-            runCatching { raf.setLength(totalBytes) }
+        val storage: EngineStorage = try {
+            storageFactory?.invoke() ?: FileEngineStorage(outputFile)
+        } catch (e: Exception) {
+            AppLogger.e("Storage", "Task #$taskId failed to open storage target", e)
+            taskScope.cancel()
+            return emitProgress(DownloadStatus.FAILED, errorMessage = "Unable to open output file: ${e.message}")
         }
-        val channel: FileChannel = raf.channel
+        AppLogger.i("Engine", "Task #$taskId opened storage: ${storage.description()} (total=$totalBytes bytes, chunks=${chunksList.size})")
+        if (settings.preallocateSpace || storage.currentLength() < totalBytes) {
+            runCatching { storage.setLength(totalBytes) }
+                .onFailure { AppLogger.w("Storage", "Task #$taskId preallocate/ftruncate skipped: ${it.message}") }
+        }
+        val channel: FileChannel = storage.channel
         val activePermits = AtomicInteger(0)
         val activeJobs = ConcurrentHashMap<Long, Job>()
         val jobIdCounter = AtomicLong(0L)
@@ -425,6 +516,7 @@ class MultiMirrorDownloadEngine(
         }
 
         suspend fun quarantineMirror(bad: MutableMirror, reason: String) {
+            AppLogger.w("Mirror", "Quarantined ${bad.source.host}: $reason")
             mutex.withLock {
                 bad.source = bad.source.copy(status = MirrorStatus.QUARANTINED, lastError = reason)
                 bad.bytesDownloaded.set(0L)
@@ -723,15 +815,31 @@ class MultiMirrorDownloadEngine(
                             }
                             throw ce
                         } catch (e: Exception) {
+                            val msg = e.message ?: "Network error"
+                            val isNoSpace = msg.contains("ENOSPC", ignoreCase = true) ||
+                                msg.contains("No space left", ignoreCase = true)
+                            if (isNoSpace) {
+                                AppLogger.e("Storage", "Task #$taskId disk full on ${mirror.source.host}: $msg")
+                                mutex.withLock {
+                                    chunk.activeJob = null
+                                    if (chunk.status == ChunkStatus.DOWNLOADING && chunk.downloadedBytes < chunk.length) {
+                                        chunk.status = ChunkStatus.PENDING
+                                        chunk.mirrorId = null
+                                    }
+                                    mirror.source = mirror.source.copy(status = MirrorStatus.FAILED, lastError = "Not enough storage space")
+                                }
+                                break
+                            }
                             val errors = mirror.errorCount.incrementAndGet()
                             val maxRetries = settingsProvider().retryCount
+                            AppLogger.w("Mirror", "Task #$taskId ${mirror.source.host} error #$errors/$maxRetries: $msg")
                             mutex.withLock {
                                 chunk.activeJob = null
                                 if (chunk.status == ChunkStatus.DOWNLOADING && chunk.downloadedBytes < chunk.length) {
                                     chunk.status = ChunkStatus.PENDING
                                     chunk.mirrorId = null
                                 }
-                                mirror.source = mirror.source.copy(lastError = e.message ?: "Network error")
+                                mirror.source = mirror.source.copy(lastError = msg)
                                 if (errors > maxRetries) {
                                     mirror.source = mirror.source.copy(status = MirrorStatus.FAILED)
                                 }
@@ -847,7 +955,44 @@ class MultiMirrorDownloadEngine(
                     chunksList.all { it.status == ChunkStatus.COMPLETED } to
                         chunksList.any { it.status == ChunkStatus.PENDING || it.status == ChunkStatus.FAILED }
                 }
-                if (doneAll) break
+                if (doneAll) {
+                    val repaired = mutex.withLock {
+                        var fixed = 0
+                        chunksList.forEach { c ->
+                            if (c.downloadedBytes < c.length) {
+                                c.status = ChunkStatus.PENDING
+                                c.mirrorId = null
+                                fixed++
+                            }
+                        }
+                        if (fixed == 0 && totalBytes > 0L) {
+                            val gaps = findMissingByteRanges(chunksList.map { it.snapshot(taskId) }, totalBytes)
+                            gaps.forEach { gap ->
+                                chunksList.add(
+                                    MutableChunk(
+                                        ChunkState(
+                                            taskId = taskId,
+                                            index = nextChunkIndex.getAndIncrement(),
+                                            startByte = gap.first,
+                                            endByte = gap.last,
+                                            downloadedBytes = 0L,
+                                            mirrorId = null,
+                                            status = ChunkStatus.PENDING
+                                        )
+                                    )
+                                )
+                                fixed++
+                            }
+                            if (gaps.isNotEmpty()) {
+                                AppLogger.e("Engine", "Task #$taskId detected ${gaps.size} missing byte range(s) before completion; repairing: $gaps")
+                            }
+                        }
+                        fixed
+                    }
+                    if (repaired == 0) break
+                    AppLogger.w("Engine", "Task #$taskId requeued $repaired incomplete/gap chunk(s) instead of completing early")
+                    continue
+                }
 
                 if (hasPendingWork) {
                     // Keep every viable mirror saturated after stall rescues or retries
@@ -880,6 +1025,7 @@ class MultiMirrorDownloadEngine(
                         } else {
                             mirrorsMap.values.firstNotNullOfOrNull { it.source.lastError } ?: "All mirrors failed"
                         }
+                        AppLogger.e("Engine", "Task #$taskId failed: $reason")
                         return emitProgress(DownloadStatus.FAILED, errorMessage = reason)
                     } else {
                         mirrorsMap.values.forEach { m ->
@@ -901,11 +1047,20 @@ class MultiMirrorDownloadEngine(
             allFinished.set(true)
             channel.force(true)
 
+            val actualLen = storage.currentLength()
+            if (totalBytes > 0L && actualLen in 0 until totalBytes) {
+                val msg = "File incomplete on disk ($actualLen / $totalBytes bytes)"
+                AppLogger.e("Engine", "Task #$taskId $msg")
+                return emitProgress(DownloadStatus.FAILED, errorMessage = msg)
+            }
+
             var verification: VerificationResult? = null
             if (settingsProvider().autoVerifyChecksum || !expectedChecksumHex.isNullOrBlank()) {
                 val algo = expectedChecksumAlgo ?: settingsProvider().defaultHashAlgorithm
                 emitProgress(DownloadStatus.VERIFYING)
-                verification = ChecksumVerifier.verifyFile(outputFile, algo, expectedChecksumHex)
+                AppLogger.i("Engine", "Task #$taskId verifying ${algo.displayName} (size=$actualLen bytes)")
+                verification = ChecksumVerifier.verifyStream(storage.openReadStream(), totalBytes, algo, expectedChecksumHex)
+                AppLogger.i("Engine", "Task #$taskId verification=${verification.status} ${verification.message.orEmpty()}")
             }
 
             val finalStatus = if (verification?.status == VerificationStatus.MISMATCH) {
@@ -914,19 +1069,20 @@ class MultiMirrorDownloadEngine(
                 DownloadStatus.COMPLETED
             }
             val errMsg = if (finalStatus == DownloadStatus.FAILED) verification?.message else null
+            AppLogger.i("Engine", "Task #$taskId finished with status=$finalStatus size=$actualLen/$totalBytes")
             emitProgress(finalStatus, verification = verification, errorMessage = errMsg)
         } catch (_: CancellationException) {
             pausedOrCancelled.set(true)
             emitProgress(DownloadStatus.PAUSED)
         } catch (e: Exception) {
+            AppLogger.e("Engine", "Task #$taskId crashed during download", e)
             emitProgress(DownloadStatus.FAILED, errorMessage = e.message ?: "Download failed")
         } finally {
             allFinished.set(true)
             reporterJob.cancel()
             watchdogJob.cancel()
             activeJobs.values.forEach { it.cancel() }
-            runCatching { channel.close() }
-            runCatching { raf.close() }
+            runCatching { storage.close() }
             taskScope.cancel()
         }
     }
@@ -934,6 +1090,7 @@ class MultiMirrorDownloadEngine(
     private suspend fun runSingleStreamFallback(
         taskId: Long,
         outputFile: File,
+        storageFactory: (() -> EngineStorage)?,
         mirrors: List<MutableMirror>,
         totalBytes: Long,
         expectedChecksumAlgo: HashAlgorithm?,
@@ -983,70 +1140,81 @@ class MultiMirrorDownloadEngine(
                     var lastEmit = 0L
                     var lastBytes = 0L
                     val buffer = ByteArray(READ_BUFFER_SIZE)
-                    outputFile.outputStream().use { out ->
-                        body.byteStream().use { input ->
-                            while (!pausedOrCancelled.get() && !stopAndKeepFlag.get()) {
-                                val read = try {
-                                    input.read(buffer)
-                                } catch (e: IOException) {
-                                    if (pausedOrCancelled.get() || stopAndKeepFlag.get()) -1 else throw e
-                                }
-                                if (read == -1) break
-                                out.write(buffer, 0, read)
-                                downloaded += read
-                                mirror.bytesDownloaded.set(downloaded)
-                                val now = System.currentTimeMillis()
-                                if (now - lastEmit >= 400L) {
-                                    val dt = ((now - lastEmit).coerceAtLeast(1L)) / 1000.0
-                                    val speed = if (lastEmit == 0L) 0L else ((downloaded - lastBytes) / dt).toLong()
-                                    mirror.speedBps = speed
-                                    lastEmit = now
-                                    lastBytes = downloaded
-                                    onEvent(
-                                        EngineProgressEvent(
-                                            status = DownloadStatus.DOWNLOADING,
-                                            downloadedBytes = downloaded,
-                                            totalBytes = knownTotal,
-                                            speedBytesPerSec = speed,
-                                            etaSeconds = if (knownTotal > 0 && speed > 0) (knownTotal - downloaded) / speed else null,
-                                            mirrors = mirrors.map { it.snapshot() },
-                                            chunks = emptyList()
+                    val storage = storageFactory?.invoke() ?: FileEngineStorage(outputFile)
+                    try {
+                        storage.openWriteStream().use { out ->
+                            body.byteStream().use { input ->
+                                while (!pausedOrCancelled.get() && !stopAndKeepFlag.get()) {
+                                    val read = try {
+                                        input.read(buffer)
+                                    } catch (e: IOException) {
+                                        if (pausedOrCancelled.get() || stopAndKeepFlag.get()) -1 else throw e
+                                    }
+                                    if (read == -1) break
+                                    out.write(buffer, 0, read)
+                                    downloaded += read
+                                    mirror.bytesDownloaded.set(downloaded)
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastEmit >= 400L) {
+                                        val dt = ((now - lastEmit).coerceAtLeast(1L)) / 1000.0
+                                        val speed = if (lastEmit == 0L) 0L else ((downloaded - lastBytes) / dt).toLong()
+                                        mirror.speedBps = speed
+                                        lastEmit = now
+                                        lastBytes = downloaded
+                                        onEvent(
+                                            EngineProgressEvent(
+                                                status = DownloadStatus.DOWNLOADING,
+                                                downloadedBytes = downloaded,
+                                                totalBytes = knownTotal,
+                                                speedBytesPerSec = speed,
+                                                etaSeconds = if (knownTotal > 0 && speed > 0) (knownTotal - downloaded) / speed else null,
+                                                mirrors = mirrors.map { it.snapshot() },
+                                                chunks = emptyList()
+                                            )
                                         )
-                                    )
+                                    }
                                 }
                             }
                         }
-                    }
-                    mirror.source = mirror.source.copy(status = MirrorStatus.IDLE)
-                    if (pausedOrCancelled.get() && !stopAndKeepFlag.get()) {
-                        return EngineProgressEvent(
-                            status = DownloadStatus.PAUSED,
+                        mirror.source = mirror.source.copy(status = MirrorStatus.IDLE)
+                        if (pausedOrCancelled.get() && !stopAndKeepFlag.get()) {
+                            return EngineProgressEvent(
+                                status = DownloadStatus.PAUSED,
+                                downloadedBytes = downloaded,
+                                totalBytes = knownTotal,
+                                speedBytesPerSec = 0L,
+                                etaSeconds = null,
+                                mirrors = mirrors.map { it.snapshot() },
+                                chunks = emptyList()
+                            ).also { onEvent(it) }
+                        }
+                        val finalTotal = if (stopAndKeepFlag.get() || knownTotal <= 0L) downloaded else knownTotal
+                        val verification = if (settings.autoVerifyChecksum || !expectedChecksumHex.isNullOrBlank()) {
+                            ChecksumVerifier.verifyStream(
+                                storage.openReadStream(),
+                                finalTotal,
+                                expectedChecksumAlgo ?: settings.defaultHashAlgorithm,
+                                expectedChecksumHex
+                            )
+                        } else null
+                        val finalStatus = if (verification?.status == VerificationStatus.MISMATCH) DownloadStatus.FAILED else DownloadStatus.COMPLETED
+                        val event = EngineProgressEvent(
+                            status = finalStatus,
                             downloadedBytes = downloaded,
-                            totalBytes = knownTotal,
+                            totalBytes = finalTotal,
                             speedBytesPerSec = 0L,
                             etaSeconds = null,
                             mirrors = mirrors.map { it.snapshot() },
-                            chunks = emptyList()
-                        ).also { onEvent(it) }
+                            chunks = emptyList(),
+                            verification = verification,
+                            errorMessage = if (finalStatus == DownloadStatus.FAILED) verification?.message else null
+                        )
+                        AppLogger.i("Engine", "Task #$taskId single-stream finished status=$finalStatus size=$downloaded/$finalTotal")
+                        onEvent(event)
+                        return event
+                    } finally {
+                        runCatching { storage.close() }
                     }
-                    val finalTotal = if (stopAndKeepFlag.get() || knownTotal <= 0L) downloaded else knownTotal
-                    val verification = if (settings.autoVerifyChecksum || !expectedChecksumHex.isNullOrBlank()) {
-                        ChecksumVerifier.verifyFile(outputFile, expectedChecksumAlgo ?: settings.defaultHashAlgorithm, expectedChecksumHex)
-                    } else null
-                    val finalStatus = if (verification?.status == VerificationStatus.MISMATCH) DownloadStatus.FAILED else DownloadStatus.COMPLETED
-                    val event = EngineProgressEvent(
-                        status = finalStatus,
-                        downloadedBytes = downloaded,
-                        totalBytes = finalTotal,
-                        speedBytesPerSec = 0L,
-                        etaSeconds = 0L,
-                        mirrors = mirrors.map { it.snapshot() },
-                        chunks = emptyList(),
-                        verification = verification,
-                        errorMessage = if (finalStatus == DownloadStatus.FAILED) verification?.message else null
-                    )
-                    onEvent(event)
-                    return event
                 }
             } catch (e: Exception) {
                 if (stopAndKeepFlag.get()) {

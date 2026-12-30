@@ -74,7 +74,9 @@ fun SettingsScreen(
     onUpdate: ((AppSettings) -> AppSettings) -> Unit,
     onSetHostLimit: (host: String, maxConnections: Int) -> Unit,
     onRemoveHostLimit: (host: String) -> Unit,
-    onCheckForUpdate: () -> Unit
+    onCheckForUpdate: () -> Unit,
+    logErrorCount: Int = 0,
+    onOpenLogs: () -> Unit = {}
 ) {
     val ctx = LocalContext.current
     var showAddHostDialog by remember { mutableStateOf(false) }
@@ -511,6 +513,15 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    OutlinedButton(
+                        onClick = onOpenLogs,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            if (logErrorCount > 0) "Diagnostic Logs ($logErrorCount error/warning)"
+                            else "Diagnostic Logs"
+                        )
+                    }
                 }
             }
         }

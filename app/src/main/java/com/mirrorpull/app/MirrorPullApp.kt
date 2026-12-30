@@ -8,6 +8,8 @@ import android.os.Build
 import com.mirrorpull.app.core.service.DownloadCoordinator
 import com.mirrorpull.app.core.storage.MirrorPullDatabase
 import com.mirrorpull.app.core.storage.SettingsRepository
+import com.mirrorpull.app.core.util.AppLogger
+import java.io.File
 
 class MirrorPullApp : Application() {
 
@@ -22,6 +24,7 @@ class MirrorPullApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        AppLogger.attachFile(File(filesDir, "logs/mirrorpull.log"))
         createNotificationChannels()
         database = MirrorPullDatabase.getInstance(this)
         settingsRepository = SettingsRepository(this)

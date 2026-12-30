@@ -89,6 +89,8 @@ fun DownloadDetailScreen(
     onOpenFile: () -> Unit,
     onShareFile: () -> Unit,
     onShareViaWifi: () -> Unit,
+    onExportToDownloads: () -> Unit,
+    onOpenLogs: () -> Unit,
     onExportMetalink: () -> Unit,
     onAddMirror: suspend (url: String) -> String,
     onPauseMirror: (Long) -> Unit,
@@ -186,7 +188,10 @@ fun DownloadDetailScreen(
                                     )
                                 }
                             }
-                            VerificationChip(task.verificationStatus)
+                            VerificationChip(
+                                status = task.verificationStatus,
+                                hasExpectedHash = !task.expectedChecksumHex.isNullOrBlank()
+                            )
                         }
 
                         if (task.status == DownloadStatus.DOWNLOADING && speedHistory.size >= 2) {
@@ -259,6 +264,27 @@ fun DownloadDetailScreen(
                                     Spacer(Modifier.width(6.dp))
                                     Text("Send Wi-Fi")
                                 }
+                            }
+                            if (task.publicUri == null) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    OutlinedButton(onClick = onExportToDownloads, modifier = Modifier.weight(1f)) {
+                                        Text("Export to Downloads")
+                                    }
+                                    OutlinedButton(onClick = onOpenLogs) {
+                                        Text("View Logs")
+                                    }
+                                }
+                            }
+                        }
+
+                        if (!task.errorMessage.isNullOrBlank()) {
+                            Text(
+                                text = task.errorMessage,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFFEF4444)
+                            )
+                            OutlinedButton(onClick = onOpenLogs) {
+                                Text("View Logs")
                             }
                         }
 

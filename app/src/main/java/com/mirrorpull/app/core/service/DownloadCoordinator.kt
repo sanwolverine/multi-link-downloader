@@ -11,8 +11,10 @@ import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Environment
+import android.os.ParcelFileDescriptor
 import android.os.StatFs
 import android.provider.MediaStore
+import android.system.Os
 import android.webkit.MimeTypeMap
 import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
@@ -21,11 +23,17 @@ import androidx.room.withTransaction
 import com.mirrorpull.app.MirrorPullApp
 import com.mirrorpull.app.core.engine.ChecksumVerifier
 import com.mirrorpull.app.core.engine.EngineProgressEvent
+import com.mirrorpull.app.core.engine.EngineStorage
 import com.mirrorpull.app.core.engine.HostConnectionLimiter
 import com.mirrorpull.app.core.engine.HostConnectionRule
 import com.mirrorpull.app.core.engine.HttpHeaderUtils
 import com.mirrorpull.app.core.engine.MirrorMatcher
 import com.mirrorpull.app.core.engine.MultiMirrorDownloadEngine
+import com.mirrorpull.app.core.util.AppLogger
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.nio.channels.FileChannel
 import com.mirrorpull.app.core.model.AppSettings
 import com.mirrorpull.app.core.model.AutoMatchMode
 import com.mirrorpull.app.core.model.ChunkState
@@ -606,19 +614,55 @@ class DownloadCoordinator(
     ): Long {
         val s = settingsRepository.settings.value
         val category = HttpHeaderUtils.categorize(probe.fileName, probe.mimeType)
-        val saveFile = resolveOutputFile(probe.fileName, category, s)
+        val mime = probe.mimeType ?: MimeTypeMap.getSingleton()
+            .getMimeTypeFromExtension(probe.fileName.substringAfterLast('.', "").lowercase())
+            ?: "application/octet-stream"
 
-        if (!hasEnoughStorage(saveFile.parentFile ?: context.filesDir, probe.totalBytes, s.minFreeSpaceMb)) {
-            _messages.tryEmit("Low storage warning: less than ${s.minFreeSpaceMb} MB buffer available")
+        // Android 10+ (when not using custom SAF folder): write directly into public
+        // Downloads/MirrorPull via MediaStore IS_PENDING=1 + ParcelFileDescriptor FileChannel
+        // so large downloads need only 1x disk space with ZERO copy at completion.
+        val pendingDirect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && s.customDownloadTreeUri.isBlank()) {
+            createPendingMediaStoreEntry(probe.fileName, category, mime, s)
+        } else null
+
+        val saveFile: File
+        val displayFileName: String
+        val initialPublicUri: String?
+        if (pendingDirect != null) {
+            initialPublicUri = pendingDirect.uri.toString()
+            displayFileName = pendingDirect.displayName
+            // Non-existent sentinel path inside Downloads so legacy File(savePath).exists() returns false
+            saveFile = File(
+                Environment.getExternalStorageDirectory(),
+                pendingDirect.relativePath + displayFileName
+            )
+            AppLogger.i("Storage", "Created zero-copy MediaStore target: ${pendingDirect.relativePath}$displayFileName (${probe.totalBytes} bytes)")
+            val freeCheckDir = Environment.getExternalStorageDirectory()
+            if (!hasEnoughStorage(freeCheckDir, probe.totalBytes, s.minFreeSpaceMb)) {
+                val avail = runCatching { StatFs(freeCheckDir.absolutePath).availableBytes }.getOrDefault(-1L)
+                AppLogger.w("Storage", "Low free space warning for $displayFileName: avail=$avail bytes, need=${probe.totalBytes} + ${s.minFreeSpaceMb} MB")
+                _messages.tryEmit("Low storage warning: less than ${s.minFreeSpaceMb} MB buffer available")
+            }
+        } else {
+            saveFile = resolveOutputFile(probe.fileName, category, s)
+            displayFileName = saveFile.name
+            initialPublicUri = null
+            AppLogger.i("Storage", "Using file staging target: ${saveFile.absolutePath} (${probe.totalBytes} bytes)")
+            if (!hasEnoughStorage(saveFile.parentFile ?: context.filesDir, probe.totalBytes, s.minFreeSpaceMb)) {
+                val avail = runCatching { StatFs((saveFile.parentFile ?: context.filesDir).absolutePath).availableBytes }.getOrDefault(-1L)
+                AppLogger.w("Storage", "Low free space warning for $displayFileName: avail=$avail bytes, need=${probe.totalBytes} + ${s.minFreeSpaceMb} MB")
+                _messages.tryEmit("Low storage warning: less than ${s.minFreeSpaceMb} MB buffer available")
+            }
         }
 
         val algo = expectedAlgo ?: probe.serverDigestAlgorithm
         val hex = ChecksumVerifier.normalizeHex(expectedHex) ?: probe.serverDigestHex
 
         val entity = DownloadEntity(
-            fileName = saveFile.name,
+            fileName = displayFileName,
             normalizedFileName = probe.normalizedFileName,
             savePath = saveFile.absolutePath,
+            publicUri = initialPublicUri,
             category = category.name,
             mimeType = probe.mimeType,
             totalBytes = probe.totalBytes,
@@ -660,9 +704,10 @@ class DownloadCoordinator(
 
         val snapshot = DownloadTaskSnapshot(
             id = taskId,
-            fileName = saveFile.name,
+            fileName = displayFileName,
             normalizedFileName = probe.normalizedFileName,
             savePath = saveFile.absolutePath,
+            publicUri = initialPublicUri,
             category = category,
             mimeType = probe.mimeType,
             totalBytes = probe.totalBytes,
@@ -742,6 +787,13 @@ class DownloadCoordinator(
                 laneProvider = dualNetworkManager
             )
             updateTask(taskId) { it.copy(status = DownloadStatus.DOWNLOADING, errorMessage = null) }
+            val directMediaUri = if (isDirectMediaStoreTask(task)) {
+                runCatching { Uri.parse(task.publicUri!!) }.getOrNull()
+            } else null
+            val storageFactory: (() -> EngineStorage)? = directMediaUri?.let { uri ->
+                { MediaStoreEngineStorage(context.contentResolver, uri, task.savePath) }
+            }
+            AppLogger.i("Download", "Starting task #$taskId '${task.fileName}' (directMediaStore=${directMediaUri != null}, total=${task.totalBytes}, mirrors=${task.mirrors.size})")
 
             val finalEvent = engine.runDownload(
                 taskId = taskId,
@@ -751,6 +803,7 @@ class DownloadCoordinator(
                 initialChunks = task.chunks,
                 expectedChecksumAlgo = task.expectedChecksumAlgo,
                 expectedChecksumHex = task.expectedChecksumHex,
+                storageFactory = storageFactory,
                 onRunningHandleReady = { handle -> runningHandles[taskId] = handle },
                 onEvent = { event -> handleEngineEvent(taskId, event) }
             )
@@ -771,12 +824,29 @@ class DownloadCoordinator(
                     downloadDao.updateVerification(taskId, ver.status.name, ver.computedHex)
                 }
 
-                // Export completed file into SAF folder or public Downloads/MirrorPull on Android 10+
                 val latestTask = _tasks.value.firstOrNull { it.id == taskId } ?: task
-                val exportedUri = exportToPublicDownloadsIfNeeded(latestTask)
-                if (exportedUri != null) {
-                    downloadDao.updatePublicUri(taskId, exportedUri.toString())
-                    updateTask(taskId) { it.copy(publicUri = exportedUri.toString()) }
+                if (directMediaUri != null) {
+                    // Instant zero-copy finalization in public Downloads/MirrorPull!
+                    runCatching {
+                        context.contentResolver.update(
+                            directMediaUri,
+                            ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) },
+                            null,
+                            null
+                        )
+                    }.onSuccess {
+                        AppLogger.i("Storage", "Published zero-copy file to Downloads: ${latestTask.fileName}")
+                        _messages.tryEmit("Saved to Downloads/MirrorPull/${latestTask.category.folderName}/${latestTask.fileName}")
+                    }.onFailure { err ->
+                        AppLogger.e("Storage", "Failed to clear IS_PENDING for ${latestTask.fileName}", err)
+                    }
+                } else {
+                    // Legacy app-private staged file or custom SAF folder
+                    val exportedUri = exportToPublicDownloadsIfNeeded(latestTask)
+                    if (exportedUri != null) {
+                        downloadDao.updatePublicUri(taskId, exportedUri.toString())
+                        updateTask(taskId) { it.copy(publicUri = exportedUri.toString()) }
+                    }
                 }
 
                 finalEvent.verification?.let { ver ->
@@ -787,6 +857,8 @@ class DownloadCoordinator(
                 if (settingsRepository.settings.value.notifyOnComplete) {
                     notifyComplete(task.fileName, finalEvent.verification)
                 }
+            } else if (finalEvent.status == DownloadStatus.FAILED) {
+                AppLogger.e("Download", "Task #$taskId failed: ${finalEvent.errorMessage}")
             }
 
             // Always advance the queue if a slot freed up (even after pause/failure),
@@ -838,9 +910,7 @@ class DownloadCoordinator(
                         lastPersistedChunkCount[taskId] = event.chunks.size
                     } else {
                         event.chunks.forEach { c ->
-                            if (c.status != com.mirrorpull.app.core.model.ChunkStatus.COMPLETED) {
-                                chunkDao.updateChunk(taskId, c.index, c.downloadedBytes, c.mirrorId, c.status.name)
-                            }
+                            chunkDao.updateChunk(taskId, c.index, c.downloadedBytes, c.mirrorId, c.status.name)
                         }
                     }
                 }
@@ -1202,6 +1272,7 @@ class DownloadCoordinator(
         val url = server.start()
         lanServer = server
         _lanShareUrl.value = url
+        AppLogger.i("WifiServer", "Started at $url (filter=${onlyTaskIds?.size ?: "all"})")
         return url
     }
 
@@ -1210,6 +1281,7 @@ class DownloadCoordinator(
         lanServer = null
         lanSharedTaskIds = null
         _lanShareUrl.value = null
+        AppLogger.i("WifiServer", "Stopped")
     }
 
     private suspend fun importUploadedFile(fileName: String, tempFile: File, bytes: Long) {
@@ -1322,9 +1394,131 @@ class DownloadCoordinator(
         return target
     }
 
+    private data class PendingMediaStoreTarget(
+        val uri: Uri,
+        val displayName: String,
+        val relativePath: String
+    )
+
+    private fun isDirectMediaStoreTask(task: DownloadTaskSnapshot): Boolean {
+        val pub = task.publicUri ?: return false
+        if (!pub.startsWith("content://media/")) return false
+        val appExt = context.getExternalFilesDir(null)?.absolutePath
+        val inAppDir = (appExt != null && task.savePath.startsWith(appExt)) ||
+            task.savePath.startsWith(context.filesDir.absolutePath)
+        return !inAppDir
+    }
+
+    private fun createPendingMediaStoreEntry(
+        fileName: String,
+        category: FileCategory,
+        mime: String,
+        settings: AppSettings
+    ): PendingMediaStoreTarget? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        val relativePath = if (settings.autoCategorize) {
+            "${Environment.DIRECTORY_DOWNLOADS}/MirrorPull/${category.folderName}/"
+        } else {
+            "${Environment.DIRECTORY_DOWNLOADS}/MirrorPull/"
+        }
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+            put(MediaStore.Downloads.MIME_TYPE, mime)
+            put(MediaStore.Downloads.RELATIVE_PATH, relativePath)
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        return runCatching {
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return@runCatching null
+            // Verify the FD actually opens in rw mode on this device before committing
+            val probePfd = resolver.openFileDescriptor(uri, "rw")
+            if (probePfd == null) {
+                runCatching { resolver.delete(uri, null, null) }
+                AppLogger.w("Storage", "MediaStore openFileDescriptor('rw') returned null; falling back to staging")
+                return@runCatching null
+            }
+            probePfd.close()
+            val actualName = resolver.query(uri, arrayOf(MediaStore.Downloads.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            } ?: fileName
+            PendingMediaStoreTarget(uri = uri, displayName = actualName, relativePath = relativePath)
+        }.onFailure { err ->
+            AppLogger.w("Storage", "Direct MediaStore entry unavailable (${err.message}); falling back to staging")
+        }.getOrNull()
+    }
+
+    private class MediaStoreEngineStorage(
+        private val resolver: android.content.ContentResolver,
+        private val uri: Uri,
+        private val displayPath: String
+    ) : EngineStorage {
+        private var pfd: ParcelFileDescriptor? = null
+        private var fos: FileOutputStream? = null
+        private var ch: FileChannel? = null
+
+        private fun ensureOpen(): FileChannel {
+            ch?.let { return it }
+            val opened = resolver.openFileDescriptor(uri, "rw")
+                ?: error("Unable to open MediaStore file descriptor for $uri")
+            val stream = FileOutputStream(opened.fileDescriptor)
+            pfd = opened
+            fos = stream
+            return stream.channel.also { ch = it }
+        }
+
+        override val channel: FileChannel get() = ensureOpen()
+
+        override fun currentLength(): Long = runCatching {
+            ensureOpen()
+            val fd = pfd?.fileDescriptor ?: return@runCatching 0L
+            Os.fstat(fd).st_size
+        }.getOrDefault(0L)
+
+        override fun setLength(bytes: Long) {
+            ensureOpen()
+            val fd = pfd?.fileDescriptor ?: return
+            Os.ftruncate(fd, bytes)
+        }
+
+        override fun openReadStream(): InputStream =
+            resolver.openInputStream(uri) ?: error("Unable to open MediaStore input stream for $uri")
+
+        override fun openWriteStream(): OutputStream =
+            resolver.openOutputStream(uri, "w") ?: error("Unable to open MediaStore output stream for $uri")
+
+        override fun description(): String = displayPath
+
+        override fun close() {
+            runCatching { ch?.close() }
+            runCatching { fos?.close() }
+            runCatching { pfd?.close() }
+            ch = null
+            fos = null
+            pfd = null
+        }
+    }
+
+    fun exportTaskToDownloads(taskId: Long) {
+        scope.launch {
+            val task = _tasks.value.firstOrNull { it.id == taskId } ?: return@launch
+            if (task.publicUri != null) {
+                _messages.tryEmit("Already exported to Downloads")
+                return@launch
+            }
+            val exportedUri = exportToPublicDownloadsIfNeeded(task)
+            if (exportedUri != null) {
+                downloadDao.updatePublicUri(taskId, exportedUri.toString())
+                updateTask(taskId) { it.copy(publicUri = exportedUri.toString()) }
+            }
+        }
+    }
+
     private suspend fun exportToPublicDownloadsIfNeeded(task: DownloadTaskSnapshot): Uri? {
         val source = File(task.savePath)
-        if (!source.exists()) return null
+        if (!source.exists()) {
+            AppLogger.w("Storage", "Export skipped: source does not exist (${task.savePath})")
+            return null
+        }
 
         return withContext(Dispatchers.IO) {
             val settings = settingsRepository.settings.value
@@ -1337,8 +1531,22 @@ class DownloadCoordinator(
                 if (safUri != null) return@withContext safUri
             }
 
-            // 2. Android 10+ public Downloads/MirrorPull via MediaStore
+            // 2. Android 10+ public Downloads/MirrorPull via MediaStore (legacy staged files only)
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return@withContext null
+
+            val sourceSize = source.length()
+            val extDir = Environment.getExternalStorageDirectory()
+            val availBytes = runCatching { StatFs(extDir.absolutePath).availableBytes }.getOrDefault(Long.MAX_VALUE)
+            val neededBytes = sourceSize + 64L * 1024L * 1024L
+            if (availBytes < neededBytes) {
+                val needGb = String.format(java.util.Locale.US, "%.1f GB", sourceSize / (1024.0 * 1024.0 * 1024.0))
+                val availGb = String.format(java.util.Locale.US, "%.1f GB", availBytes / (1024.0 * 1024.0 * 1024.0))
+                val msg = "Not enough free space to copy ${source.name} to Downloads (need ~$needGb free for copy, have $availGb). File is safe in app storage — use Wi-Fi Transfer, Share, or free space and tap Export to Downloads."
+                AppLogger.e("Storage", msg)
+                _messages.tryEmit(msg)
+                return@withContext null
+            }
+
             val relativePath = if (settings.autoCategorize) {
                 "${Environment.DIRECTORY_DOWNLOADS}/MirrorPull/${task.category.folderName}/"
             } else {
@@ -1368,15 +1576,17 @@ class DownloadCoordinator(
                         }
                     }
                 }
-                if (copiedBytes != source.length()) {
-                    error("Incomplete export: $copiedBytes / ${source.length()} bytes")
+                if (copiedBytes != sourceSize) {
+                    error("Incomplete export: $copiedBytes / $sourceSize bytes")
                 }
                 resolver.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
                 runCatching { source.delete() }
+                AppLogger.i("Storage", "Exported legacy staged file to $relativePath${source.name} ($copiedBytes bytes)")
                 _messages.tryEmit("Saved to $relativePath${source.name}")
                 uri
             } catch (e: Exception) {
                 runCatching { resolver.delete(uri, null, null) }
+                AppLogger.e("Storage", "Export to Downloads failed for ${source.name}", e)
                 _messages.tryEmit("Export to Downloads failed: ${e.message}")
                 null
             }

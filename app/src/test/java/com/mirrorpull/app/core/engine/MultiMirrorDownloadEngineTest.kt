@@ -1,6 +1,8 @@
 package com.mirrorpull.app.core.engine
 
 import com.mirrorpull.app.core.model.AppSettings
+import com.mirrorpull.app.core.model.ChunkState
+import com.mirrorpull.app.core.model.ChunkStatus
 import com.mirrorpull.app.core.model.DownloadStatus
 import com.mirrorpull.app.core.model.HashAlgorithm
 import com.mirrorpull.app.core.model.MirrorSource
@@ -302,6 +304,62 @@ class MultiMirrorDownloadEngineTest {
         } finally {
             s1.shutdown()
             s2.shutdown()
+        }
+    }
+
+    @Test
+    fun `repairs missing chunk gaps and clears speed and eta on completion`() = runTest {
+        val total = 256 * 1024L
+        val payload = Random(313).nextBytes(total.toInt())
+        val expectedSha = ChecksumVerifier.hashBytes(payload, HashAlgorithm.SHA256)
+
+        // Intentionally omit middle range [65536..131071] and trailing [196608..262143]
+        val partialChunks = listOf(
+            ChunkState(taskId = 7L, index = 0, startByte = 0L, endByte = 65_535L, downloadedBytes = 0L, status = ChunkStatus.PENDING),
+            ChunkState(taskId = 7L, index = 1, startByte = 131_072L, endByte = 196_607L, downloadedBytes = 0L, status = ChunkStatus.PENDING)
+        )
+        val completedOnlyPartial = listOf(
+            ChunkState(taskId = 7L, index = 0, startByte = 0L, endByte = 65_535L, downloadedBytes = 65_536L, status = ChunkStatus.COMPLETED),
+            ChunkState(taskId = 7L, index = 1, startByte = 131_072L, endByte = 196_607L, downloadedBytes = 65_536L, status = ChunkStatus.COMPLETED)
+        )
+        val gaps = MultiMirrorDownloadEngine.findMissingByteRanges(completedOnlyPartial, total)
+        assertEquals(listOf(65_536L..131_071L, 196_608L..262_143L), gaps)
+
+        val server = createRangeServer(payload)
+        try {
+            val outFile = tempFolder.newFile("repaired.bin")
+            val engine = MultiMirrorDownloadEngine(
+                client = OkHttpClient(),
+                settingsProvider = {
+                    AppSettings(
+                        maxTotalConnectionsPerFile = 4,
+                        maxConnectionsPerMirror = 2,
+                        autoVerifyChecksum = true
+                    )
+                }
+            )
+            val mirrors = listOf(
+                MirrorSource(id = 1, taskId = 7L, url = server.url("/f").toString(), host = "m1", maxConnections = 2)
+            )
+            val result = engine.runDownload(
+                taskId = 7L,
+                outputFile = outFile,
+                totalBytes = total,
+                initialMirrors = mirrors,
+                initialChunks = partialChunks,
+                expectedChecksumAlgo = HashAlgorithm.SHA256,
+                expectedChecksumHex = expectedSha,
+                onEvent = {}
+            )
+            assertEquals(DownloadStatus.COMPLETED, result.status)
+            assertEquals(total, result.downloadedBytes)
+            assertEquals(0L, result.speedBytesPerSec)
+            assertEquals(null, result.etaSeconds)
+            assertEquals(VerificationStatus.VERIFIED, result.verification?.status)
+            assertArrayEquals(payload, outFile.readBytes())
+            assertTrue(MultiMirrorDownloadEngine.findMissingByteRanges(result.chunks, total).isEmpty())
+        } finally {
+            server.shutdown()
         }
     }
 }

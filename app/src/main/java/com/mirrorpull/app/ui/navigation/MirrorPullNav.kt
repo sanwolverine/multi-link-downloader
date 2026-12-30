@@ -76,6 +76,7 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
     val dualNetworkStatus by coordinator.dualNetworkStatus.collectAsState()
     val lanShareUrl by coordinator.lanShareUrl.collectAsState()
     val lanTransferEvents by coordinator.lanTransferEvents.collectAsState()
+    val logLines by com.mirrorpull.app.core.util.AppLogger.lines.collectAsState()
     val settings by coordinator.settingsRepository.settings.collectAsState()
     val hostRules by coordinator.hostRules.collectAsState()
     val mirrorPrompt by coordinator.mirrorPrompt.collectAsState()
@@ -90,6 +91,7 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
     var selectedTaskId by remember { mutableStateOf<Long?>(null) }
     var showAddDialog by remember { mutableStateOf(false) }
     var showWifiShareDialog by remember { mutableStateOf(false) }
+    var showLogsDialog by remember { mutableStateOf(false) }
     var requestedBrowserUrl by remember { mutableStateOf<String?>(null) }
 
     var availableUpdate by remember { mutableStateOf<ReleaseUpdateInfo?>(null) }
@@ -281,6 +283,8 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
                                 coordinator.startLanShare(setOf(selectedTask.id))
                                 showWifiShareDialog = true
                             },
+                            onExportToDownloads = { coordinator.exportTaskToDownloads(selectedTask.id) },
+                            onOpenLogs = { showLogsDialog = true },
                             onExportMetalink = { coordinator.exportMetalink(selectedTask) },
                             onAddMirror = { url -> coordinator.addMirrorToTaskByUrl(selectedTask.id, url) },
                             onPauseMirror = { mid -> coordinator.pauseMirror(selectedTask.id, mid) },
@@ -339,7 +343,9 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
                                 },
                                 onSetHostLimit = { host, max -> coordinator.setManualHostLimit(host, max) },
                                 onRemoveHostLimit = { host -> coordinator.removeHostLimit(host) },
-                                onCheckForUpdate = { checkForUpdate(manual = true) }
+                                onCheckForUpdate = { checkForUpdate(manual = true) },
+                                logErrorCount = logLines.count { it.contains("[E/") || it.contains("[W/") || it.contains("[CRASH]") },
+                                onOpenLogs = { showLogsDialog = true }
                             )
                             RootTab.BROWSER -> Unit
                         }
@@ -530,6 +536,45 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
                 runCatching { context.startActivity(android.content.Intent.createChooser(intent, "Share Wi-Fi Transfer URL")) }
             },
             onDismiss = { showWifiShareDialog = false }
+        )
+    }
+
+    if (showLogsDialog) {
+        com.mirrorpull.app.ui.components.DiagnosticLogsDialog(
+            lines = logLines,
+            onCopy = {
+                val text = com.mirrorpull.app.core.util.AppLogger.exportAllText().ifBlank { "No logs yet." }
+                val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("MirrorPull Logs", text))
+                scope.launch { snackbarHostState.showSnackbar("Copied logs to clipboard") }
+            },
+            onShare = {
+                val text = com.mirrorpull.app.core.util.AppLogger.exportAllText().ifBlank { "No logs yet." }
+                runCatching {
+                    val exportDir = java.io.File(context.cacheDir, "exports").apply { mkdirs() }
+                    val outFile = java.io.File(exportDir, "mirrorpull-logs.txt")
+                    outFile.writeText(text)
+                    val uri = androidx.core.content.FileProvider.getUriForFile(
+                        context,
+                        "${context.packageName}.fileprovider",
+                        outFile
+                    )
+                    val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                        putExtra(android.content.Intent.EXTRA_SUBJECT, "MirrorPull Diagnostic Logs")
+                        addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    context.startActivity(android.content.Intent.createChooser(intent, "Share Diagnostic Logs"))
+                }.onFailure { err ->
+                    scope.launch { snackbarHostState.showSnackbar("Share logs failed: ${err.message}") }
+                }
+            },
+            onClear = {
+                com.mirrorpull.app.core.util.AppLogger.clear()
+                scope.launch { snackbarHostState.showSnackbar("Logs cleared") }
+            },
+            onDismiss = { showLogsDialog = false }
         )
     }
 

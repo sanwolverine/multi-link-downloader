@@ -212,9 +212,13 @@ fun StatusPill(
 }
 
 @Composable
-fun VerificationChip(status: VerificationStatus) {
+fun VerificationChip(status: VerificationStatus, hasExpectedHash: Boolean = true) {
     when (status) {
-        VerificationStatus.VERIFIED -> StatusPill("Verified", Color(0xFF10B981))
+        VerificationStatus.VERIFIED -> if (hasExpectedHash) {
+            StatusPill("Verified", Color(0xFF10B981))
+        } else {
+            StatusPill("Hashed", Color(0xFF0EA5E9))
+        }
         VerificationStatus.MISMATCH -> StatusPill("Hash Mismatch", Color(0xFFEF4444))
         VerificationStatus.VERIFYING -> StatusPill("Verifying…", Color(0xFF0EA5E9))
         VerificationStatus.ERROR -> StatusPill("Verify Error", Color(0xFFF59E0B))
@@ -584,6 +588,119 @@ fun WifiShareDialog(
             androidx.compose.material3.TextButton(onClick = onDismiss) {
                 Text(if (isRunning) "Keep Running" else "Close")
             }
+        }
+    )
+}
+
+@Composable
+fun DiagnosticLogsDialog(
+    lines: List<String>,
+    onCopy: () -> Unit,
+    onShare: () -> Unit,
+    onClear: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    var filter by remember { mutableStateOf("All") }
+    val filters = listOf("All", "Errors", "Storage", "Engine", "Mirror")
+    val filtered = remember(lines, filter) {
+        val base = when (filter) {
+            "Errors" -> lines.filter { it.contains("[E/") || it.contains("[W/") || it.contains("[CRASH]") }
+            "Storage" -> lines.filter { it.contains("/Storage]") || it.contains("ENOSPC", ignoreCase = true) }
+            "Engine" -> lines.filter { it.contains("/Engine]") || it.contains("/Download]") }
+            "Mirror" -> lines.filter { it.contains("/Mirror]") }
+            else -> lines
+        }
+        base.asReversed() // newest first for immediate visibility
+    }
+
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Diagnostic Logs")
+                StatusPill("${filtered.size} lines", Color(0xFF0EA5E9))
+            }
+        },
+        text = {
+            androidx.compose.foundation.layout.Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                androidx.compose.foundation.lazy.LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    items(filters.size) { idx ->
+                        val label = filters[idx]
+                        androidx.compose.material3.FilterChip(
+                            selected = filter == label,
+                            onClick = { filter = label },
+                            label = { Text(label) }
+                        )
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(300.dp)
+                ) {
+                    if (filtered.isEmpty()) {
+                        Box(
+                            modifier = Modifier.fillMaxWidth().padding(16.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                "No log entries yet.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    } else {
+                        androidx.compose.foundation.lazy.LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            items(filtered.size) { idx ->
+                                val line = filtered[idx]
+                                val lineColor = when {
+                                    line.contains("[E/") || line.contains("[CRASH]") -> Color(0xFFEF4444)
+                                    line.contains("[W/") -> Color(0xFFF59E0B)
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                                Text(
+                                    text = line,
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace
+                                    ),
+                                    color = lineColor
+                                )
+                            }
+                        }
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    androidx.compose.material3.OutlinedButton(
+                        onClick = onCopy,
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Copy") }
+                    androidx.compose.material3.OutlinedButton(
+                        onClick = onShare,
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Share") }
+                    androidx.compose.material3.TextButton(
+                        onClick = onClear
+                    ) { Text("Clear") }
+                }
+            }
+        },
+        confirmButton = {
+            androidx.compose.material3.TextButton(onClick = onDismiss) { Text("Close") }
         }
     )
 }

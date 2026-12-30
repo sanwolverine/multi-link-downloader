@@ -509,7 +509,10 @@ private fun DownloadTaskCard(
                         },
                         color = statusColor(task.status)
                     )
-                    VerificationChip(task.verificationStatus)
+                    VerificationChip(
+                        status = task.verificationStatus,
+                        hasExpectedHash = !task.expectedChecksumHex.isNullOrBlank()
+                    )
                 }
 
                 if (task.status == DownloadStatus.DOWNLOADING) {
