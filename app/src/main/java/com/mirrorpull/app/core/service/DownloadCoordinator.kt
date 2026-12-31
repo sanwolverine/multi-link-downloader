@@ -99,6 +99,18 @@ data class RefreshMirrorRequest(
     val oldUrl: String
 )
 
+data class ExportProgress(
+    val taskId: Long,
+    val fileName: String,
+    val copiedBytes: Long,
+    val totalBytes: Long,
+    val speedBps: Long,
+    val destinationLabel: String
+) {
+    val progress: Float
+        get() = if (totalBytes > 0L) (copiedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+}
+
 class DownloadCoordinator(
     private val context: Context,
     private val database: MirrorPullDatabase,
@@ -121,6 +133,10 @@ class DownloadCoordinator(
 
     private val _refreshRequest = MutableStateFlow<RefreshMirrorRequest?>(null)
     val refreshRequest: StateFlow<RefreshMirrorRequest?> = _refreshRequest.asStateFlow()
+
+    private val _exportProgress = MutableStateFlow<ExportProgress?>(null)
+    val exportProgress: StateFlow<ExportProgress?> = _exportProgress.asStateFlow()
+    private var exportJob: kotlinx.coroutines.Job? = null
 
     private val prefs = context.getSharedPreferences("mirrorpull_prefs", Context.MODE_PRIVATE)
     private val _hostRules = MutableStateFlow<List<HostConnectionRule>>(emptyList())
@@ -918,6 +934,115 @@ class DownloadCoordinator(
         }
     }
 
+    /**
+     * Repairs a task that was prematurely marked COMPLETED while missing chunks or byte gaps
+     * (e.g., 98% downloaded in earlier betas) without re-downloading already completed chunks.
+     */
+    fun repairAndResumeTask(taskId: Long) {
+        if (runningHandles.containsKey(taskId)) return
+        scope.launch {
+            val entity = downloadDao.getDownloadById(taskId) ?: return@launch
+            val currentSnapshot = _tasks.value.firstOrNull { it.id == taskId }
+            val localFile = File(entity.savePath)
+            val isDirect = currentSnapshot?.let { isDirectMediaStoreTask(it) } == true
+            if (!localFile.exists() && !isDirect) {
+                val msg = "Cannot resume: source file not found (${entity.savePath})"
+                AppLogger.e("Repair", msg)
+                _messages.tryEmit(msg)
+                return@launch
+            }
+
+            val rawChunks = chunkDao.getChunksForTask(taskId).map { it.toModel() }
+            var fixedCount = 0
+            val updatedChunks = rawChunks.map { c ->
+                if (c.downloadedBytes < c.length) {
+                    fixedCount++
+                    c.copy(status = com.mirrorpull.app.core.model.ChunkStatus.PENDING, mirrorId = null)
+                } else {
+                    c
+                }
+            }.toMutableList()
+
+            if (entity.totalBytes > 0L) {
+                val gaps = MultiMirrorDownloadEngine.findMissingByteRanges(updatedChunks, entity.totalBytes)
+                var nextIdx = (updatedChunks.maxOfOrNull { it.index } ?: -1) + 1
+                // Add only gaps that aren't already covered by the incomplete chunks we just reset
+                val existingRanges = updatedChunks.filter { it.status == com.mirrorpull.app.core.model.ChunkStatus.PENDING }
+                gaps.forEach { gap ->
+                    val alreadyQueued = existingRanges.any {
+                        val haveStart = it.startByte + it.downloadedBytes
+                        gap.first >= haveStart && gap.last <= it.endByte
+                    }
+                    if (!alreadyQueued) {
+                        updatedChunks += ChunkState(
+                            taskId = taskId,
+                            index = nextIdx++,
+                            startByte = gap.first,
+                            endByte = gap.last,
+                            downloadedBytes = 0L,
+                            mirrorId = null,
+                            status = com.mirrorpull.app.core.model.ChunkStatus.PENDING
+                        )
+                        fixedCount++
+                    }
+                }
+            }
+
+            val repairedDone = updatedChunks.sumOf { it.downloadedBytes.coerceAtMost(it.length) }
+            if (fixedCount == 0 && entity.totalBytes > 0L && repairedDone >= entity.totalBytes) {
+                val msg = "All chunks already report 100% downloaded ($repairedDone / ${entity.totalBytes} bytes)"
+                AppLogger.i("Repair", "Task #$taskId: $msg")
+                _messages.tryEmit(msg)
+                return@launch
+            }
+
+            val missingBytes = if (entity.totalBytes > 0L) (entity.totalBytes - repairedDone).coerceAtLeast(0L) else 0L
+            val mirrors = mirrorDao.getMirrorsForTask(taskId).map { it.toModel() }.map { m ->
+                if (m.status == MirrorStatus.FAILED) m.copy(status = MirrorStatus.IDLE, errorCount = 0) else m
+            }
+
+            database.withTransaction {
+                chunkDao.deleteForTask(taskId)
+                chunkDao.insertAll(updatedChunks.map { it.toEntity() })
+                mirrors.forEach { m ->
+                    mirrorDao.updateState(m.id, m.status.name, m.bytesDownloaded, m.errorCount, m.lastError, m.latencyMs)
+                }
+                downloadDao.update(
+                    entity.copy(
+                        status = DownloadStatus.QUEUED.name,
+                        downloadedBytes = repairedDone,
+                        completedAt = null,
+                        verificationStatus = VerificationStatus.NONE.name,
+                        computedChecksumHex = null,
+                        errorMessage = null
+                    )
+                )
+            }
+
+            updateTask(taskId) { t ->
+                t.copy(
+                    status = DownloadStatus.QUEUED,
+                    downloadedBytes = repairedDone,
+                    speedBytesPerSec = 0L,
+                    etaSeconds = null,
+                    chunks = updatedChunks,
+                    mirrors = mirrors,
+                    completedAt = null,
+                    verificationStatus = VerificationStatus.NONE,
+                    computedChecksumHex = null,
+                    errorMessage = null
+                )
+            }
+
+            AppLogger.i(
+                "Repair",
+                "Task #$taskId '${entity.fileName}': queued $fixedCount missing/incomplete chunk(s) (~$missingBytes bytes remaining out of ${entity.totalBytes})"
+            )
+            _messages.tryEmit("Resuming $fixedCount missing chunk(s) (~${com.mirrorpull.app.ui.components.Formatters.bytes(missingBytes)} remaining)")
+            startOrResumeTask(taskId)
+        }
+    }
+
     fun pauseTask(taskId: Long) {
         runningHandles[taskId]?.pauseOrCancel()
         updateTask(taskId) { it.copy(status = DownloadStatus.PAUSED, speedBytesPerSec = 0L, etaSeconds = null) }
@@ -1498,17 +1623,176 @@ class DownloadCoordinator(
         }
     }
 
-    fun exportTaskToDownloads(taskId: Long) {
-        scope.launch {
-            val task = _tasks.value.firstOrNull { it.id == taskId } ?: return@launch
-            if (task.publicUri != null) {
-                _messages.tryEmit("Already exported to Downloads")
+    fun cancelExport() {
+        exportJob?.cancel()
+        exportJob = null
+        _exportProgress.value = null
+        AppLogger.i("Storage", "Export cancelled by user")
+    }
+
+    fun exportTaskToExternalDrive(taskId: Long, treeUri: Uri) {
+        if (exportJob?.isActive == true) {
+            _messages.tryEmit("Another export is already in progress")
+            return
+        }
+        val task = _tasks.value.firstOrNull { it.id == taskId } ?: return
+        exportJob = scope.launch {
+            val localFile = File(task.savePath)
+            val isStagedLocal = localFile.exists() && !isDirectMediaStoreTask(task)
+            val sourceUri = task.publicUri?.let { runCatching { Uri.parse(it) }.getOrNull() }
+            if (!isStagedLocal && sourceUri == null) {
+                val msg = "Cannot export: source file not found"
+                AppLogger.e("Storage", msg)
+                _messages.tryEmit(msg)
                 return@launch
             }
-            val exportedUri = exportToPublicDownloadsIfNeeded(task)
-            if (exportedUri != null) {
-                downloadDao.updatePublicUri(taskId, exportedUri.toString())
-                updateTask(taskId) { it.copy(publicUri = exportedUri.toString()) }
+
+            val totalSize = if (isStagedLocal) localFile.length() else task.totalBytes.coerceAtLeast(0L)
+            val mime = task.mimeType ?: MimeTypeMap.getSingleton()
+                .getMimeTypeFromExtension(task.fileName.substringAfterLast('.', "").lowercase())
+                ?: "application/octet-stream"
+
+            val settings = settingsRepository.settings.value
+            val root = runCatching { DocumentFile.fromTreeUri(context, treeUri) }.getOrNull()
+            if (root == null || !root.canWrite()) {
+                val msg = "Selected folder is not writable — please pick a folder on the external drive"
+                AppLogger.e("Storage", "External export failed: $msg ($treeUri)")
+                _messages.tryEmit(msg)
+                return@launch
+            }
+
+            val targetDir = if (settings.autoCategorize) {
+                root.findFile(task.category.folderName) ?: root.createDirectory(task.category.folderName) ?: root
+            } else root
+            var displayName = task.fileName
+            if (targetDir.findFile(displayName) != null) {
+                val dot = task.fileName.lastIndexOf('.')
+                val stem = if (dot > 0) task.fileName.substring(0, dot) else task.fileName
+                val ext = if (dot > 0) task.fileName.substring(dot) else ""
+                var i = 1
+                while (targetDir.findFile("$stem ($i)$ext") != null) i++
+                displayName = "$stem ($i)$ext"
+            }
+
+            val destLabel = root.name ?: "External Drive"
+            val doc = runCatching { targetDir.createFile(mime, displayName) }.getOrNull()
+            if (doc == null) {
+                val msg = "Could not create '$displayName' on $destLabel"
+                AppLogger.e("Storage", msg)
+                _messages.tryEmit(msg)
+                return@launch
+            }
+
+            AppLogger.i("Storage", "Exporting '${task.fileName}' ($totalSize bytes) to '$destLabel/$displayName' (move=$isStagedLocal)")
+            _exportProgress.value = ExportProgress(
+                taskId = taskId,
+                fileName = task.fileName,
+                copiedBytes = 0L,
+                totalBytes = totalSize,
+                speedBps = 0L,
+                destinationLabel = destLabel
+            )
+
+            var copiedBytes = 0L
+            var lastTickMs = System.currentTimeMillis()
+            var lastTickBytes = 0L
+            try {
+                val out = context.contentResolver.openOutputStream(doc.uri)
+                    ?: error("Unable to open output stream on $destLabel")
+                val input = if (isStagedLocal) {
+                    localFile.inputStream()
+                } else {
+                    context.contentResolver.openInputStream(sourceUri!!)
+                        ?: error("Unable to open source file stream")
+                }
+
+                out.use { output ->
+                    input.use { src ->
+                        val buf = ByteArray(512 * 1024)
+                        while (true) {
+                            kotlinx.coroutines.currentCoroutineContext().let { ctx ->
+                                if (!ctx[kotlinx.coroutines.Job]!!.isActive) {
+                                    throw kotlinx.coroutines.CancellationException("Export cancelled")
+                                }
+                            }
+                            val read = src.read(buf)
+                            if (read <= 0) break
+                            output.write(buf, 0, read)
+                            copiedBytes += read
+
+                            val now = System.currentTimeMillis()
+                            if (now - lastTickMs >= 350L) {
+                                val dt = ((now - lastTickMs).coerceAtLeast(1L)) / 1000.0
+                                val speed = ((copiedBytes - lastTickBytes) / dt).toLong().coerceAtLeast(0L)
+                                lastTickMs = now
+                                lastTickBytes = copiedBytes
+                                _exportProgress.value = ExportProgress(
+                                    taskId = taskId,
+                                    fileName = task.fileName,
+                                    copiedBytes = copiedBytes,
+                                    totalBytes = totalSize,
+                                    speedBps = speed,
+                                    destinationLabel = destLabel
+                                )
+                            }
+                        }
+                        output.flush()
+                    }
+                }
+
+                if (totalSize > 0L && copiedBytes != totalSize) {
+                    error("Incomplete export: $copiedBytes / $totalSize bytes")
+                }
+
+                if (isStagedLocal) {
+                    runCatching { localFile.delete() }
+                    downloadDao.updatePublicUri(taskId, doc.uri.toString())
+                    updateTask(taskId) { it.copy(publicUri = doc.uri.toString()) }
+                    AppLogger.i("Storage", "Moved '${task.fileName}' to '$destLabel/$displayName' ($copiedBytes bytes) and freed internal staging copy")
+                    _messages.tryEmit("Moved to $destLabel/$displayName — internal space freed!")
+                } else {
+                    AppLogger.i("Storage", "Copied '${task.fileName}' to '$destLabel/$displayName' ($copiedBytes bytes)")
+                    _messages.tryEmit("Copied to $destLabel/$displayName")
+                }
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                runCatching { doc.delete() }
+                AppLogger.i("Storage", "Export of '${task.fileName}' cancelled; partial file removed, source intact")
+                _messages.tryEmit("Export cancelled — original file kept intact")
+            } catch (e: Exception) {
+                runCatching { doc.delete() }
+                val extraHint = if (totalSize >= 4L * 1024L * 1024L * 1024L && copiedBytes in (3900L * 1024 * 1024)..(4300L * 1024 * 1024)) {
+                    " (FAT32 drives cannot store files over 4 GB — use exFAT/NTFS)"
+                } else ""
+                val msg = "Export to $destLabel failed: ${e.message}$extraHint"
+                AppLogger.e("Storage", msg, e)
+                _messages.tryEmit(msg)
+            } finally {
+                _exportProgress.value = null
+                exportJob = null
+            }
+        }
+    }
+
+    fun exportTaskToDownloads(taskId: Long) {
+        if (exportJob?.isActive == true) {
+            _messages.tryEmit("Another export is already in progress")
+            return
+        }
+        exportJob = scope.launch {
+            try {
+                val task = _tasks.value.firstOrNull { it.id == taskId } ?: return@launch
+                if (task.publicUri != null) {
+                    _messages.tryEmit("Already exported to Downloads")
+                    return@launch
+                }
+                val exportedUri = exportToPublicDownloadsIfNeeded(task)
+                if (exportedUri != null) {
+                    downloadDao.updatePublicUri(taskId, exportedUri.toString())
+                    updateTask(taskId) { it.copy(publicUri = exportedUri.toString()) }
+                }
+            } finally {
+                _exportProgress.value = null
+                exportJob = null
             }
         }
     }
@@ -1541,7 +1825,7 @@ class DownloadCoordinator(
             if (availBytes < neededBytes) {
                 val needGb = String.format(java.util.Locale.US, "%.1f GB", sourceSize / (1024.0 * 1024.0 * 1024.0))
                 val availGb = String.format(java.util.Locale.US, "%.1f GB", availBytes / (1024.0 * 1024.0 * 1024.0))
-                val msg = "Not enough free space to copy ${source.name} to Downloads (need ~$needGb free for copy, have $availGb). File is safe in app storage — use Wi-Fi Transfer, Share, or free space and tap Export to Downloads."
+                val msg = "Not enough free space to copy ${source.name} to Downloads (need ~$needGb free for copy, have $availGb). File is safe in app storage — use Export to External Drive, Wi-Fi Transfer, Share, or free space."
                 AppLogger.e("Storage", msg)
                 _messages.tryEmit(msg)
                 return@withContext null
@@ -1562,17 +1846,47 @@ class DownloadCoordinator(
 
             val resolver = context.contentResolver
             val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return@withContext null
+            _exportProgress.value = ExportProgress(
+                taskId = task.id,
+                fileName = task.fileName,
+                copiedBytes = 0L,
+                totalBytes = sourceSize,
+                speedBps = 0L,
+                destinationLabel = "Downloads"
+            )
+            var lastTickMs = System.currentTimeMillis()
+            var lastTickBytes = 0L
             try {
                 var copiedBytes = 0L
                 val outStream = resolver.openOutputStream(uri) ?: error("Unable to open MediaStore output stream")
                 outStream.use { out ->
                     source.inputStream().use { input ->
-                        val buffer = ByteArray(128 * 1024)
+                        val buffer = ByteArray(512 * 1024)
                         while (true) {
+                            kotlinx.coroutines.currentCoroutineContext().let { ctx ->
+                                if (!ctx[kotlinx.coroutines.Job]!!.isActive) {
+                                    throw kotlinx.coroutines.CancellationException("Export cancelled")
+                                }
+                            }
                             val read = input.read(buffer)
                             if (read <= 0) break
                             out.write(buffer, 0, read)
                             copiedBytes += read
+                            val now = System.currentTimeMillis()
+                            if (now - lastTickMs >= 350L) {
+                                val dt = ((now - lastTickMs).coerceAtLeast(1L)) / 1000.0
+                                val speed = ((copiedBytes - lastTickBytes) / dt).toLong().coerceAtLeast(0L)
+                                lastTickMs = now
+                                lastTickBytes = copiedBytes
+                                _exportProgress.value = ExportProgress(
+                                    taskId = task.id,
+                                    fileName = task.fileName,
+                                    copiedBytes = copiedBytes,
+                                    totalBytes = sourceSize,
+                                    speedBps = speed,
+                                    destinationLabel = "Downloads"
+                                )
+                            }
                         }
                     }
                 }
@@ -1584,11 +1898,17 @@ class DownloadCoordinator(
                 AppLogger.i("Storage", "Exported legacy staged file to $relativePath${source.name} ($copiedBytes bytes)")
                 _messages.tryEmit("Saved to $relativePath${source.name}")
                 uri
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                runCatching { resolver.delete(uri, null, null) }
+                _messages.tryEmit("Export cancelled — original file kept intact")
+                null
             } catch (e: Exception) {
                 runCatching { resolver.delete(uri, null, null) }
                 AppLogger.e("Storage", "Export to Downloads failed for ${source.name}", e)
                 _messages.tryEmit("Export to Downloads failed: ${e.message}")
                 null
+            } finally {
+                _exportProgress.value = null
             }
         }
     }

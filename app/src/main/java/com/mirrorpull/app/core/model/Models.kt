@@ -190,7 +190,7 @@ data class ChunkState(
 ) {
     val length: Long get() = (endByte - startByte) + 1L
     val currentOffset: Long get() = startByte + downloadedBytes
-    val isComplete: Boolean get() = status == ChunkStatus.COMPLETED || downloadedBytes >= length
+    val isComplete: Boolean get() = status == ChunkStatus.COMPLETED && downloadedBytes >= length
 }
 
 data class VerificationResult(

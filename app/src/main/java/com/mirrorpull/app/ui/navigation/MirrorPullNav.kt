@@ -76,6 +76,7 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
     val dualNetworkStatus by coordinator.dualNetworkStatus.collectAsState()
     val lanShareUrl by coordinator.lanShareUrl.collectAsState()
     val lanTransferEvents by coordinator.lanTransferEvents.collectAsState()
+    val exportProgress by coordinator.exportProgress.collectAsState()
     val logLines by com.mirrorpull.app.core.util.AppLogger.lines.collectAsState()
     val settings by coordinator.settingsRepository.settings.collectAsState()
     val hostRules by coordinator.hostRules.collectAsState()
@@ -284,6 +285,10 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
                                 showWifiShareDialog = true
                             },
                             onExportToDownloads = { coordinator.exportTaskToDownloads(selectedTask.id) },
+                            onExportToExternalDrive = { treeUri -> coordinator.exportTaskToExternalDrive(selectedTask.id, treeUri) },
+                            exportProgress = exportProgress,
+                            onCancelExport = { coordinator.cancelExport() },
+                            onRepairAndResume = { coordinator.repairAndResumeTask(selectedTask.id) },
                             onOpenLogs = { showLogsDialog = true },
                             onExportMetalink = { coordinator.exportMetalink(selectedTask) },
                             onAddMirror = { url -> coordinator.addMirrorToTaskByUrl(selectedTask.id, url) },

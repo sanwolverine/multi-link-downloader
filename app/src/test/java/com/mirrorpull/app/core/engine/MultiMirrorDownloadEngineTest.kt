@@ -358,6 +358,9 @@ class MultiMirrorDownloadEngineTest {
             assertEquals(VerificationStatus.VERIFIED, result.verification?.status)
             assertArrayEquals(payload, outFile.readBytes())
             assertTrue(MultiMirrorDownloadEngine.findMissingByteRanges(result.chunks, total).isEmpty())
+            val fakeDone = ChunkState(taskId = 7L, index = 99, startByte = 0L, endByte = 99L, downloadedBytes = 50L, status = ChunkStatus.COMPLETED)
+            assertEquals(false, fakeDone.isComplete)
+            assertEquals(true, fakeDone.copy(downloadedBytes = 100L).isComplete)
         } finally {
             server.shutdown()
         }

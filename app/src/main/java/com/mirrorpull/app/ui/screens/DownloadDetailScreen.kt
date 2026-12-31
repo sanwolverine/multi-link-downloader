@@ -90,6 +90,10 @@ fun DownloadDetailScreen(
     onShareFile: () -> Unit,
     onShareViaWifi: () -> Unit,
     onExportToDownloads: () -> Unit,
+    onExportToExternalDrive: (android.net.Uri) -> Unit,
+    exportProgress: com.mirrorpull.app.core.service.ExportProgress?,
+    onCancelExport: () -> Unit,
+    onRepairAndResume: () -> Unit,
     onOpenLogs: () -> Unit,
     onExportMetalink: () -> Unit,
     onAddMirror: suspend (url: String) -> String,
@@ -102,6 +106,12 @@ fun DownloadDetailScreen(
 ) {
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
+
+    val externalDriveLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        contract = androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) onExportToExternalDrive(uri)
+    }
 
     var showAddMirrorDialog by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
@@ -253,6 +263,45 @@ fun DownloadDetailScreen(
                         }
 
                         if (task.status == DownloadStatus.COMPLETED) {
+                            val incompleteChunkCount = task.chunks.count { it.downloadedBytes < it.length }
+                            val missingGaps = if (task.totalBytes > 0L && task.chunks.isNotEmpty()) {
+                                com.mirrorpull.app.core.engine.MultiMirrorDownloadEngine.findMissingByteRanges(task.chunks, task.totalBytes)
+                            } else emptyList()
+                            val missingBytes = when {
+                                missingGaps.isNotEmpty() -> missingGaps.sumOf { (it.last - it.first) + 1L }
+                                task.totalBytes > 0L && task.downloadedBytes < task.totalBytes -> task.totalBytes - task.downloadedBytes
+                                else -> 0L
+                            }
+                            if (missingBytes > 0L || incompleteChunkCount > 0) {
+                                androidx.compose.material3.Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = Color(0xFFF59E0B).copy(alpha = 0.14f),
+                                    border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.5f)),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(
+                                            text = "Incomplete download detected (~${Formatters.bytes(missingBytes)} missing" +
+                                                (if (incompleteChunkCount > 0) ", $incompleteChunkCount chunk(s)" else "") +
+                                                "). You can resume only the remaining bytes without re-downloading.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = Color(0xFFD97706)
+                                        )
+                                        Button(
+                                            onClick = onRepairAndResume,
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Resume Missing ${Formatters.bytes(missingBytes)}")
+                                        }
+                                    }
+                                }
+                            }
+
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 OutlinedButton(onClick = onShareFile, modifier = Modifier.weight(1f)) {
                                     Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -265,7 +314,52 @@ fun DownloadDetailScreen(
                                     Text("Send Wi-Fi")
                                 }
                             }
-                            if (task.publicUri == null) {
+
+                            val activeExport = exportProgress?.takeIf { it.taskId == task.id }
+                            if (activeExport != null) {
+                                androidx.compose.material3.Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                "Exporting to ${activeExport.destinationLabel} (${(activeExport.progress * 100).toInt()}%)",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            TextButton(onClick = onCancelExport) { Text("Cancel") }
+                                        }
+                                        androidx.compose.material3.LinearProgressIndicator(
+                                            progress = { activeExport.progress },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                        Text(
+                                            "${Formatters.bytes(activeExport.copiedBytes)} / ${Formatters.bytes(activeExport.totalBytes)} • ${Formatters.speed(activeExport.speedBps)}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = { externalDriveLauncher.launch(null) },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("Export to External Drive (USB / SD)")
+                                }
+                            }
+
+                            if (task.publicUri == null && activeExport == null) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                     OutlinedButton(onClick = onExportToDownloads, modifier = Modifier.weight(1f)) {
                                         Text("Export to Downloads")
