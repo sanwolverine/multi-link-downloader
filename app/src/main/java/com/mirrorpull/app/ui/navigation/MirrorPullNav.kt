@@ -93,6 +93,7 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
     var showAddDialog by remember { mutableStateOf(false) }
     var showWifiShareDialog by remember { mutableStateOf(false) }
     var showLogsDialog by remember { mutableStateOf(false) }
+    var browserFullscreen by remember { mutableStateOf(false) }
     var requestedBrowserUrl by remember { mutableStateOf<String?>(null) }
 
     var availableUpdate by remember { mutableStateOf<ReleaseUpdateInfo?>(null) }
@@ -191,7 +192,7 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         bottomBar = {
-            if (selectedTask == null) {
+            if (selectedTask == null && !(currentTab == RootTab.BROWSER && browserFullscreen)) {
                 val activeCount = tasks.count {
                     it.status == com.mirrorpull.app.core.model.DownloadStatus.DOWNLOADING ||
                         it.status == com.mirrorpull.app.core.model.DownloadStatus.QUEUED
@@ -257,7 +258,8 @@ fun MirrorPullRoot(coordinator: DownloadCoordinator) {
                     },
                     onClearHistory = {
                         scope.launch { coordinator.clearHistory() }
-                    }
+                    },
+                    onFullscreenChanged = { browserFullscreen = it }
                 )
             }
 

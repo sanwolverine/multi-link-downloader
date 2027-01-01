@@ -322,7 +322,7 @@ fun DownloadsScreen(
             } else {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 88.dp),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 108.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     if (activeTasks.isNotEmpty()) {
@@ -330,6 +330,10 @@ fun DownloadsScreen(
                             Surface(
                                 shape = RoundedCornerShape(18.dp),
                                 color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                                border = androidx.compose.foundation.BorderStroke(
+                                    1.dp,
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)
+                                ),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Column(
@@ -409,11 +413,37 @@ private fun DownloadTaskCard(
     onResume: () -> Unit,
     onRequestDelete: () -> Unit
 ) {
+    val completedParts = remember(task.chunks) { task.chunks.count { it.isComplete } }
+    val storageLabel = remember(task.publicUri, task.savePath) {
+        when {
+            task.publicUri?.startsWith("content://com.android.externalstorage") == true -> "SD / USB"
+            task.publicUri != null -> "Downloads"
+            task.savePath.contains("/Android/data/") -> "App storage"
+            else -> "Internal"
+        }
+    }
+    val timingText = remember(task.status, task.completedAt, task.createdAt, task.etaSeconds, task.progress) {
+        when (task.status) {
+            DownloadStatus.DOWNLOADING -> "ETA ${Formatters.eta(task.etaSeconds)} • ${(task.progress * 100).toInt()}%"
+            DownloadStatus.COMPLETED -> {
+                val durSec = task.completedAt?.let { ((it - task.createdAt) / 1000L).coerceAtLeast(0L) }
+                val durLabel = if (durSec != null && durSec > 0L) "${Formatters.eta(durSec)} • " else ""
+                "${durLabel}${(task.progress * 100).toInt()}%"
+            }
+            else -> if (task.totalBytes > 0) "${(task.progress * 100).toInt()}%" else ""
+        }
+    }
+
     Card(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick),
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(18.dp),
+        border = androidx.compose.foundation.BorderStroke(
+            1.dp,
+            if (task.status == DownloadStatus.DOWNLOADING) MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
+            else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
+        ),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
     ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -432,10 +462,11 @@ private fun DownloadTaskCard(
                     }
                 }
                 Spacer(Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
                         text = task.fileName,
                         style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -444,9 +475,12 @@ private fun DownloadTaskCard(
                             append(Formatters.bytes(task.downloadedBytes))
                             if (task.totalBytes > 0) append(" / ${Formatters.bytes(task.totalBytes)}")
                             append(" • ${task.mirrors.size} mirror${if (task.mirrors.size == 1) "" else "s"}")
+                            if (task.chunks.isNotEmpty()) append(" • $completedParts/${task.chunks.size} parts")
                         },
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
@@ -492,40 +526,51 @@ private fun DownloadTaskCard(
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    StatusPill(
-                        text = when (task.status) {
-                            DownloadStatus.DOWNLOADING -> Formatters.speed(task.speedBytesPerSec)
-                            DownloadStatus.QUEUED -> "Queued"
-                            DownloadStatus.PROBING -> "Probing"
-                            DownloadStatus.PAUSED -> "Paused"
-                            DownloadStatus.VERIFYING -> "Verifying"
-                            DownloadStatus.COMPLETED -> "Completed"
-                            DownloadStatus.FAILED -> "Failed"
-                            DownloadStatus.CANCELLED -> "Cancelled"
-                        },
-                        color = statusColor(task.status)
-                    )
-                    VerificationChip(
-                        status = task.verificationStatus,
-                        hasExpectedHash = !task.expectedChecksumHex.isNullOrBlank()
-                    )
+                LazyRow(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    item {
+                        StatusPill(
+                            text = when (task.status) {
+                                DownloadStatus.DOWNLOADING -> Formatters.speed(task.speedBytesPerSec)
+                                DownloadStatus.QUEUED -> "Queued"
+                                DownloadStatus.PROBING -> "Probing"
+                                DownloadStatus.PAUSED -> "Paused"
+                                DownloadStatus.VERIFYING -> "Verifying"
+                                DownloadStatus.COMPLETED -> "Completed"
+                                DownloadStatus.FAILED -> "Failed"
+                                DownloadStatus.CANCELLED -> "Cancelled"
+                            },
+                            color = statusColor(task.status)
+                        )
+                    }
+                    if (task.verificationStatus != com.mirrorpull.app.core.model.VerificationStatus.NONE) {
+                        item {
+                            VerificationChip(
+                                status = task.verificationStatus,
+                                hasExpectedHash = !task.expectedChecksumHex.isNullOrBlank()
+                            )
+                        }
+                    }
+                    item {
+                        StatusPill(
+                            text = storageLabel,
+                            color = if (storageLabel == "App storage") Color(0xFFF59E0B) else Color(0xFF64748B)
+                        )
+                    }
                 }
 
-                if (task.status == DownloadStatus.DOWNLOADING) {
+                if (timingText.isNotEmpty()) {
                     Text(
-                        text = "ETA ${Formatters.eta(task.etaSeconds)} • ${(task.progress * 100).toInt()}%",
+                        text = timingText,
                         style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                } else if (task.totalBytes > 0) {
-                    Text(
-                        text = "${(task.progress * 100).toInt()}%",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1
                     )
                 }
             }
@@ -550,33 +595,44 @@ private fun EmptyDownloadsState(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(32.dp),
+            .padding(24.dp),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Surface(
             shape = CircleShape,
             color = MaterialTheme.colorScheme.primaryContainer,
-            modifier = Modifier.size(72.dp)
+            modifier = Modifier.size(68.dp)
         ) {
             Box(contentAlignment = Alignment.Center) {
                 Icon(
                     Icons.Rounded.Download,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                    modifier = Modifier.size(36.dp)
+                    modifier = Modifier.size(34.dp)
                 )
             }
         }
-        Spacer(Modifier.height(16.dp))
-        Text("No downloads yet", style = MaterialTheme.typography.titleLarge)
-        Spacer(Modifier.height(6.dp))
-        Text(
-            "Browse websites in the built-in browser to grab links and fuse matching mirrors, or paste multiple URLs directly.",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        Spacer(Modifier.height(20.dp))
+        Spacer(Modifier.height(14.dp))
+        Text("No downloads yet", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(12.dp))
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("How MirrorPull works", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
+                Text("1. Browse or paste links — grab direct files or auto-fetch from hosters like LinkGrabber.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("2. Add mirrors for speed — add the same file from multiple sites to download parts in parallel.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("3. Verify & save directly — SHA-256 checks integrity and saves to Downloads/MirrorPull with 1x disk space.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        Spacer(Modifier.height(18.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             OutlinedButton(onClick = onOpenBrowser) {
                 Icon(Icons.Rounded.Language, contentDescription = null, modifier = Modifier.size(18.dp))

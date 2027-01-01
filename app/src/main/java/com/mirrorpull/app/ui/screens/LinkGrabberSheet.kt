@@ -220,6 +220,26 @@ fun LinkGrabberSheet(
             }
 
             if (!state.isScanning && allFiles.isNotEmpty()) {
+                val selectedFiles = allFiles.filter { it.url in state.selectedUrls }
+                val knownSelectedBytes = selectedFiles.filter { it.sizeBytes > 0L }.sumOf { it.sizeBytes }
+                val unknownCount = selectedFiles.count { it.sizeBytes <= 0L }
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = buildString {
+                            append("Selected: ${selectedFiles.size} file(s)")
+                            if (knownSelectedBytes > 0L) append(" • ${Formatters.bytes(knownSelectedBytes)}")
+                            if (unknownCount > 0) append(" (+$unknownCount unknown size)")
+                            if (selectedCount >= 2) append(" — tap Merge Mirrors if they are the same file")
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)

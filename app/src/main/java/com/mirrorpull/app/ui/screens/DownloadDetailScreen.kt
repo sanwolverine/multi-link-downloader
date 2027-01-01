@@ -216,10 +216,55 @@ fun DownloadDetailScreen(
                             com.mirrorpull.app.ui.components.DualNetworkMeter(dualNetworkStatus)
                         }
 
+                        // Compact 2x2 File Download Stats Grid
+                        val completedChunks = task.chunks.count { it.isComplete }
+                        val activeMirrors = task.mirrors.count { it.status == MirrorStatus.ACTIVE }
+                        val storageShort = when {
+                            task.publicUri?.startsWith("content://com.android.externalstorage") == true -> "SD / USB"
+                            task.publicUri != null -> "Downloads"
+                            task.savePath.contains("/Android/data/") -> "App storage"
+                            else -> "Internal"
+                        }
+                        val durLabel = task.completedAt?.let {
+                            val sec = ((it - task.createdAt) / 1000L).coerceAtLeast(1L)
+                            Formatters.eta(sec)
+                        }
+                        val timingValue = when {
+                            task.status == DownloadStatus.DOWNLOADING -> "${Formatters.speed(task.speedBytesPerSec)} • ${Formatters.eta(task.etaSeconds)}"
+                            durLabel != null -> "Took $durLabel"
+                            else -> Formatters.speed(task.speedBytesPerSec)
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                DetailStatTile(
+                                    label = "Progress",
+                                    value = "${(task.progress * 100).toInt()}% (${Formatters.bytes(task.downloadedBytes)})",
+                                    modifier = Modifier.weight(1f)
+                                )
+                                DetailStatTile(
+                                    label = "Parts",
+                                    value = if (task.chunks.isNotEmpty()) "$completedChunks / ${task.chunks.size} done" else "Single stream",
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                DetailStatTile(
+                                    label = if (task.status == DownloadStatus.DOWNLOADING) "Speed & ETA" else "Duration",
+                                    value = timingValue,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                DetailStatTile(
+                                    label = "Storage & Mirrors",
+                                    value = "$storageShort • ${if (activeMirrors > 0) "$activeMirrors/" else ""}${task.mirrors.size} mirrors",
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+
                         if (task.chunks.isNotEmpty()) {
                             ChunkGridMap(chunks = task.chunks, mirrors = task.mirrors)
                             Text(
-                                "${task.chunks.count { it.isComplete }} / ${task.chunks.size} chunks completed (color-coded by mirror)",
+                                "$completedChunks / ${task.chunks.size} chunks completed • Colors match each mirror; empty white space means bytes still remaining.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -394,11 +439,18 @@ fun DownloadDetailScreen(
             }
 
             item(key = "mirrors-header") {
-                Text(
-                    "Mirror Pool (${task.mirrors.size})",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        "Mirror Pool (${task.mirrors.size})",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        "Add the same file from other websites to pull parts in parallel for faster speed. Expired links can be refreshed in the browser.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
 
             val maxMirrorBytes = task.mirrors.maxOfOrNull { it.bytesDownloaded }?.coerceAtLeast(1L) ?: 1L
@@ -428,6 +480,11 @@ fun DownloadDetailScreen(
                             Icon(Icons.Rounded.VerifiedUser, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                             Text("Checksum & Integrity", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                         }
+                        Text(
+                            "Paste an official hash (or .sha256 URL) to prove zero corruption. Without an expected hash, MirrorPull computes the hash and labels it \"Hashed\".",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
 
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             HashAlgorithm.entries.forEach { algo ->
@@ -676,6 +733,39 @@ private fun MirrorSourceCard(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun DetailStatTile(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier
+) {
+    androidx.compose.material3.Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = value,
+                style = MaterialTheme.typography.bodySmall,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
